@@ -2,7 +2,6 @@ import Foundation
 
 public enum WidgetsKind: String, CaseIterable {
     case assist = "WidgetAssist"
-    case actions = "WidgetActions"
     case openPage = "WidgetOpenPage"
     case gauge = "WidgetGauge"
     case details = "WidgetDetails"
@@ -10,8 +9,12 @@ public enum WidgetsKind: String, CaseIterable {
     case sensors
     case custom
     case commonlyUsedEntities
+    case areas
+    case entities
+    case energy
     case controlAutomation
     case todoList
+    case calendar
     case controlScript
     case controlScene
     case controlAssist
@@ -22,12 +25,6 @@ public enum WidgetsKind: String, CaseIterable {
     case controlFan
     case controlOpenEntity
     case controlOpenCamera
-    case controlOpenCamerasList
-    case controlOpenLock
-    case controlOpenCoverEntity
-    case controlOpenInputBoolean
-    case controlOpenLight
-    case controlOpenSwitch
-    case controlOpenSensor
     case controlButton
+    case controlOpenHomeAssistant
 }

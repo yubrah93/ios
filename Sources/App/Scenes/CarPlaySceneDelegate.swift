@@ -1,31 +1,10 @@
 import CarPlay
 import Combine
-import Communicator
 import GRDB
 import HAKit
 import PromiseKit
 import Shared
 
-public protocol EntitiesStateSubscription {
-    func subscribe()
-    func unsubscribe()
-}
-
-enum CarPlaySupportedDomains {
-    static var all: [Domain] = [
-        .light,
-        .button,
-        .cover,
-        .inputBoolean,
-        .inputButton,
-        .lock,
-        .scene,
-        .script,
-        .switch,
-    ]
-}
-
-@available(iOS 16.0, *)
 class CarPlaySceneDelegate: UIResponder {
     private var interfaceController: CPInterfaceController?
     private var entitiesSubscriptionToken: HACancellable?
@@ -35,24 +14,31 @@ class CarPlaySceneDelegate: UIResponder {
     private var serversListTemplate: (any CarPlayTemplateProvider)?
     private var quickAccessListTemplate: (any CarPlayTemplateProvider)?
     private var areasZonesListTemplate: (any CarPlayTemplateProvider)?
-    private var includedDomains: [Domain] = CarPlaySupportedDomains.all
+    /// Quick Access folders promoted to their own tab, keyed by folder id.
+    private var folderTabTemplates: [String: any CarPlayTemplateProvider] = [:]
+    private var includedDomains: [Domain] = Domain.carPlaySupported
 
-    private var allTemplates: [any CarPlayTemplateProvider] {
+    var allTemplates: [any CarPlayTemplateProvider] {
         [
             quickAccessListTemplate,
             areasZonesListTemplate,
             domainsListTemplate,
             serversListTemplate,
-        ].compactMap({ $0 })
+        ].compactMap({ $0 }) + Array(folderTabTemplates.values)
+    }
+
+    /// Templates fed by the Quick Access per-server entity subscriptions: the Quick Access tab and
+    /// every folder tab (folder items live inside the Quick Access configuration).
+    private var quickAccessStateTemplates: [any CarPlayTemplateProvider] {
+        [quickAccessListTemplate].compactMap({ $0 }) + Array(folderTabTemplates.values)
     }
 
     private var cachedConfig: CarPlayConfig?
     private var configObservation: AnyDatabaseCancellable?
     private var latestStates: HACachedStates?
-
-    private var preferredServerId: String {
-        prefs.string(forKey: CarPlayServersListTemplate.carPlayPreferredServerKey) ?? ""
-    }
+    private var latestStatesServerId: String?
+    private var latestQuickAccessStatesPerServer: [String: HACachedStates] = [:]
+    private var quickAccessSubscriptionKey: [String: [String]] = [:]
 
     deinit {
         entitiesSubscriptionToken?.cancel()
@@ -67,9 +53,41 @@ class CarPlaySceneDelegate: UIResponder {
     private func setTemplates(config: CarPlayConfig?) {
         var visibleTemplates: [any CarPlayTemplateProvider] = []
         if let config {
-            guard config != cachedConfig else { return }
+            let tabFolders: [MagicItem] = config.tabFolders ?? []
+            subscribeToQuickAccessEntitiesChanges(configEntities: config.quickAccessItems + tabFolders)
+            guard hasConfigChanged(config, comparedTo: cachedConfig) else { return }
+            let previousTabs = cachedConfig?.tabs
+            let previousFolderTabSignature = folderTabSignature(config: cachedConfig)
             cachedConfig = config
-            subscribeToQuickAccessEntitiesChanges(configEntities: cachedConfig?.quickAccessItems ?? [])
+
+            // Content-only changes (quick access items, layout, add/edit visibility) don't alter the tab
+            // structure, so refresh the existing providers instead of replacing the root template. Replacing
+            // the root mid-transition (e.g. while the in-car add item flow is dismissing its confirmation and
+            // popping back) fails silently and leaves the CarPlay screen blank. Folder tabs bake their name
+            // and icon into the tab bar, so a change to those requires a rebuild too.
+            if previousTabs == config.tabs, previousFolderTabSignature == folderTabSignature(config: config) {
+                updateTemplates()
+                return
+            }
+
+            // Tabs can be removed from the configuration while their template instances are still
+            // cached on the scene delegate. Clear those references before rebuilding so hidden
+            // tabs stop receiving replays and state updates through `allTemplates`.
+            if !config.tabs.contains(.quickAccess) {
+                quickAccessListTemplate = nil
+            }
+            if !config.tabs.contains(.areas) {
+                areasZonesListTemplate = nil
+            }
+            if !config.tabs.contains(.domains) {
+                domainsListTemplate = nil
+            }
+            if !config.tabs.contains(.settings) {
+                serversListTemplate = nil
+            }
+            // Folder tabs always rebuild so they pick up the folder's current name and icon.
+            folderTabTemplates = [:]
+
             visibleTemplates = config.tabs.compactMap {
                 switch $0 {
                 case .quickAccess:
@@ -84,12 +102,37 @@ class CarPlaySceneDelegate: UIResponder {
                 case .settings:
                     buildServerTab()
                     return serversListTemplate
+                case let .folder(folderId):
+                    guard let folder = config.folder(withId: folderId) else {
+                        Current.Log.error("CarPlay folder tab references missing folder \(folderId); skipping tab")
+                        return nil
+                    }
+                    let provider = CarPlayQuickAccessTemplate.buildFolderTab(folder: folder)
+                    folderTabTemplates[folderId] = provider
+                    return provider
                 }
             }
         } else {
+            subscribeToQuickAccessEntitiesChanges(configEntities: [])
+            // The no-config tab set below differs from any stored config's tabs; clear the cache so a config
+            // appearing later always rebuilds instead of matching a stale tab comparison.
+            cachedConfig = nil
+            folderTabTemplates = [:]
             buildQuickAccessTab()
             buildServerTab()
             visibleTemplates = allTemplates
+        }
+
+        // CarPlay rejects tab bars with more templates than the system maximum.
+        let maximumTabCount = CPTabBarTemplate.maximumTabCount
+        if visibleTemplates.count > maximumTabCount {
+            Current.Log
+                .error("CarPlay tab count \(visibleTemplates.count) exceeds maximum \(maximumTabCount); truncating")
+            let hiddenTemplates = visibleTemplates.suffix(visibleTemplates.count - maximumTabCount)
+            visibleTemplates = Array(visibleTemplates.prefix(maximumTabCount))
+            folderTabTemplates = folderTabTemplates.filter { _, provider in
+                !hiddenTemplates.contains(where: { $0.template == provider.template })
+            }
         }
 
         let tabBar = CPTabBarTemplate(templates: visibleTemplates.map { templateProvider in
@@ -98,10 +141,43 @@ class CarPlaySceneDelegate: UIResponder {
         setInterfaceControllerForChildren()
         interfaceController?.setRootTemplate(tabBar, animated: true, completion: nil)
         updateTemplates()
+        // The selected-server subscription may already have usable data when tabs are rebuilt.
+        // Replay it so controls/areas do not flash empty while waiting for the next cache event.
+        replaySelectedServerStates()
+        // Folder tabs consume the quick access per-server snapshots; replay them so freshly built
+        // folder tabs don't flash empty entity rows.
+        replayQuickAccessStates()
+    }
+
+    /// `CarPlayConfig`'s synthesized equality compares `MagicItem`s by identity only, which misses
+    /// content edits such as items added inside a folder or customization changes. Compare item
+    /// content hashes as well so those edits refresh the templates live.
+    private func hasConfigChanged(_ config: CarPlayConfig, comparedTo cached: CarPlayConfig?) -> Bool {
+        guard let cached else { return true }
+        return config != cached
+            || config.quickAccessItems.map(\.contentHash) != cached.quickAccessItems.map(\.contentHash)
+            || config.tabFolders?.map(\.contentHash) != cached.tabFolders?.map(\.contentHash)
+    }
+
+    /// Signature of the folder tabs' display metadata (name/icon), which is baked into the tab bar
+    /// at build time and therefore requires a rebuild when it changes.
+    private func folderTabSignature(config: CarPlayConfig?) -> [String] {
+        guard let config else { return [] }
+        return config.tabs.compactMap(\.folderId).map { folderId in
+            let folder = config.folder(withId: folderId)
+            return [
+                folderId,
+                folder?.displayText ?? "",
+                folder?.customization?.icon ?? "",
+            ].joined(separator: "|")
+        }
     }
 
     private func buildQuickAccessTab() {
         quickAccessListTemplate = CarPlayQuickAccessTemplate.build()
+        // Quick access keeps a separate per-server cache for its mixed-server entities,
+        // so restore that snapshot immediately when the template is recreated.
+        replayQuickAccessStates()
     }
 
     private func buildServerTab() {
@@ -115,6 +191,9 @@ class CarPlaySceneDelegate: UIResponder {
         serversListTemplate?.interfaceController = interfaceController
         quickAccessListTemplate?.interfaceController = interfaceController
         areasZonesListTemplate?.interfaceController = interfaceController
+        for var folderTemplate in folderTabTemplates.values {
+            folderTemplate.interfaceController = interfaceController
+        }
     }
 
     @objc private func updateTemplates() {
@@ -122,8 +201,10 @@ class CarPlaySceneDelegate: UIResponder {
     }
 
     private func subscribeToEntitiesChanges() {
-        guard let server = Current.servers.server(forServerIdentifier: preferredServerId) ?? Current.servers.all.first else { return }
+        guard let server = CarPlayPreferredServer.current else { return }
         entitiesSubscriptionToken?.cancel()
+        latestStates = nil
+        latestStatesServerId = nil
 
         var filter: [String: Any] = [:]
         if server.info.version > .canSubscribeEntitiesChangesWithFilter {
@@ -138,8 +219,9 @@ class CarPlaySceneDelegate: UIResponder {
         Current.api(for: server)?.connection.disconnect()
         entitiesSubscriptionToken = Current.api(for: server)?.connection.caches.states(filter)
             .subscribe { [weak self] _, states in
+                self?.latestStates = states
+                self?.latestStatesServerId = server.identifier.rawValue
                 self?.allTemplates.forEach {
-                    self?.latestStates = states
                     $0.entitiesStateChange(serverId: server.identifier.rawValue, entities: states)
                 }
             }
@@ -147,41 +229,93 @@ class CarPlaySceneDelegate: UIResponder {
 
     // Quick access entities may not be from the same server that is selected as default in CarPlay
     private func subscribeToQuickAccessEntitiesChanges(configEntities: [MagicItem]) {
-        quickAccessEntitiesSubscriptionTokens.forEach({ $0?.cancel() })
-        let entityItems = configEntities.filter({ $0.type == .entity })
-        guard !entityItems.isEmpty else {
-            Current.Log.info("No quick access entities to subscribe to")
+        // Folder items live one level deep; include their children so entities inside folders
+        // (rendered in folder tabs and pushed folder lists) receive state updates too.
+        var entityItems: [MagicItem] = []
+        for item in configEntities {
+            if item.type == .entity {
+                entityItems.append(item)
+            }
+            for child in item.items ?? [] where child.type == .entity {
+                entityItems.append(child)
+            }
+        }
+        let entityItemsByServer = Dictionary(grouping: entityItems, by: \.serverId)
+        let subscriptionKey = entityItemsByServer.mapValues { items in
+            Array(Set(items.map(\.id))).sorted()
+        }
+
+        guard subscriptionKey != quickAccessSubscriptionKey else {
+            replayQuickAccessStates()
             return
         }
 
-        let servers = entityItems.map(\.serverId)
+        quickAccessSubscriptionKey = subscriptionKey
+        quickAccessEntitiesSubscriptionTokens.forEach({ $0?.cancel() })
+        quickAccessEntitiesSubscriptionTokens = []
 
-        servers.forEach { serverId in
+        guard !entityItems.isEmpty else {
+            Current.Log.info("No quick access entities to subscribe to")
+            latestQuickAccessStatesPerServer = [:]
+            return
+        }
+
+        let servers = Set(entityItemsByServer.keys)
+        latestQuickAccessStatesPerServer = latestQuickAccessStatesPerServer.filter { servers.contains($0.key) }
+
+        entityItemsByServer.forEach { serverId, serverEntityItems in
             guard let server = Current.servers.all.first(where: { $0.identifier.rawValue == serverId }) else { return }
+            guard let api = Current.api(for: server) else {
+                Current.Log
+                    .error("No API available to subscribe to CarPlay quick access entities for server \(serverId)")
+                return
+            }
+
             var filter: [String: Any] = [:]
             if server.info.version > .canSubscribeEntitiesChangesWithFilter {
                 filter = [
                     "include": [
-                        "entities": entityItems.filter({ $0.serverId == serverId }).map(\.id),
+                        "entities": serverEntityItems.map(\.id),
                     ],
                 ]
             }
 
+            api.connectWebSocketIfNeeded()
             quickAccessEntitiesSubscriptionTokens.append(
-                Current.api(for: server)?.connection.caches.states(filter)
+                api.connection.caches.states(filter)
                     .subscribe { [weak self] _, states in
-                        self?.quickAccessListTemplate?.entitiesStateChange(
-                            serverId: serverId,
-                            entities: states
-                        )
+                        self?.latestQuickAccessStatesPerServer[serverId] = states
+                        self?.quickAccessStateTemplates.forEach {
+                            $0.entitiesStateChange(serverId: serverId, entities: states)
+                        }
                     }
             )
         }
     }
 
+    private func replayQuickAccessStates() {
+        for (serverId, states) in latestQuickAccessStatesPerServer {
+            quickAccessStateTemplates.forEach { $0.entitiesStateChange(serverId: serverId, entities: states) }
+        }
+    }
+
+    private func replaySelectedServerStates() {
+        guard let latestStates, let latestStatesServerId else { return }
+
+        [
+            areasZonesListTemplate,
+            domainsListTemplate,
+            serversListTemplate,
+        ].compactMap({ $0 }).forEach {
+            $0.entitiesStateChange(serverId: latestStatesServerId, entities: latestStates)
+        }
+    }
+
     private func observeCarPlayConfigChanges() {
         configObservation?.cancel()
-        let observation = ValueObservation.tracking(CarPlayConfig.fetchOne)
+        let observation = ValueObservation.tracking { db in
+            try CarPlayConfig.fetchOne(db)
+        }
         configObservation = observation.start(
             in: Current.database(),
             onError: { error in
@@ -197,7 +331,6 @@ class CarPlaySceneDelegate: UIResponder {
 
 // MARK: - CPTemplateApplicationSceneDelegate
 
-@available(iOS 16.0, *)
 extension CarPlaySceneDelegate: CPTemplateApplicationSceneDelegate {
     func templateApplicationScene(
         _ templateApplicationScene: CPTemplateApplicationScene,
@@ -212,13 +345,20 @@ extension CarPlaySceneDelegate: CPTemplateApplicationSceneDelegate {
     }
 }
 
-@available(iOS 16.0, *)
 extension CarPlaySceneDelegate: CPInterfaceControllerDelegate {
     func templateWillDisappear(_ aTemplate: CPTemplate, animated: Bool) {
         allTemplates.forEach { $0.templateWillDisappear(template: aTemplate) }
     }
 
     func templateWillAppear(_ aTemplate: CPTemplate, animated: Bool) {
+        if quickAccessStateTemplates.contains(where: { $0.template == aTemplate }) {
+            replayQuickAccessStates()
+        }
+        if domainsListTemplate?.template == aTemplate || areasZonesListTemplate?.template == aTemplate {
+            // Navigating back to controls/areas does not guarantee a fresh websocket emission.
+            // Reusing the latest selected-server snapshot keeps those tabs populated.
+            replaySelectedServerStates()
+        }
         allTemplates.forEach { $0.templateWillAppear(template: aTemplate) }
     }
 }

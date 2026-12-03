@@ -1,11 +1,12 @@
 import AppIntents
 import Foundation
 import HAKit
+import HAKit_PromiseKit
 import Shared
 import SwiftUI
 
-@available(iOS 16.4, *)
-/// Intent activate scenes or scripts
+/// Runs a domain's main action outright: presses a button, activates a scene, runs a script,
+/// triggers an automation.
 struct CustomWidgetActivateAppIntent: AppIntent {
     static var title: LocalizedStringResource = "Activate"
     static var isDiscoverable: Bool = false
@@ -19,35 +20,46 @@ struct CustomWidgetActivateAppIntent: AppIntent {
     var entityId: String?
 
     func perform() async throws -> some IntentResult {
-        guard let serverId,
-              let domainString = domain,
-              let domain = Domain(rawValue: domainString),
-              let entityId,
-              let server = Current.servers.all.first(where: { server in
-                  server.identifier.rawValue == serverId
-              }), let connection = Current.api(for: server)?.connection else {
+        Current.Log.verbose(
+            "ActivateAppIntent: perform started, serverId: \(String(describing: serverId)), domain: \(String(describing: domain)), entityId: \(String(describing: entityId))"
+        )
+        guard let serverId, let domainString = domain, let entityId else {
+            Current.Log
+                .error(
+                    "ActivateAppIntent: missing parameters, serverId: \(String(describing: serverId)), domain: \(String(describing: domain)), entityId: \(String(describing: entityId))"
+                )
+            return .result()
+        }
+        guard let domain = Domain(rawValue: domainString) else {
+            Current.Log.error("ActivateAppIntent: unknown domain '\(domainString)', entityId: \(entityId)")
+            return .result()
+        }
+        guard let connection = CustomWidgetIntentHelper.resolveConnection(
+            serverId: serverId,
+            intentName: "ActivateAppIntent"
+        ) else {
             return .result()
         }
         AppIntentHaptics.notify()
 
-        guard let request: HATypedRequest<HAResponseVoid> = {
-            switch domain {
-            case .script:
-                return .runScript(entityId: entityId)
-            case .scene:
-                return .applyScene(entityId: entityId)
-            default:
-                Current.Log.error("Attempt to use ActivateAppIntent with unsupported domain \(domain)")
-                return nil
-            }
-        }() else {
+        guard let request = HATypedRequest<HAResponseVoid>.mainAction(domain: domain, entityId: entityId) else {
+            Current.Log
+                .error(
+                    "ActivateAppIntent: unsupported domain \(domain), entityId: \(entityId), serverId: \(serverId)"
+                )
             return .result()
         }
 
+        Current.Log.verbose(
+            "ActivateAppIntent: sending activate action, serverId: \(serverId), domain: \(domain.rawValue), entityId: \(entityId)"
+        )
         await withCheckedContinuation { continuation in
             connection.send(request).promise.pipe { result in
                 switch result {
                 case .fulfilled:
+                    Current.Log.verbose(
+                        "ActivateAppIntent: activate action succeeded, serverId: \(serverId), domain: \(domain.rawValue), entityId: \(entityId)"
+                    )
                     continuation.resume()
                 case let .rejected(error):
                     Current.Log

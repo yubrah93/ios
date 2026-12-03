@@ -1,8 +1,9 @@
 import GRDB
 @testable import Shared
+import SharedTesting
 import Testing
 
-@Suite("Database Table Protocol Tests")
+@Suite("Database Table Protocol Tests", .sharedState)
 struct DatabaseTableProtocolTests {
     @Test("HAppEntityTable conforms to DatabaseTableProtocol")
     func hAppEntityTableConformance() throws {
@@ -35,6 +36,16 @@ struct DatabaseTableProtocolTests {
         #expect(Set(table.definedColumns) == Set(expectedColumns))
     }
 
+    @Test("AppIconShortcutConfigTable conforms to DatabaseTableProtocol")
+    func appIconShortcutConfigTableConformance() throws {
+        let table = AppIconShortcutConfigTable()
+        #expect(table.tableName == GRDBDatabaseTable.appIconShortcutConfig.rawValue)
+        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
+
+        let expectedColumns = DatabaseTables.AppIconShortcutConfig.allCases.map(\.rawValue)
+        #expect(Set(table.definedColumns) == Set(expectedColumns))
+    }
+
     @Test("AssistPipelinesTable conforms to DatabaseTableProtocol")
     func assistPipelinesTableConformance() throws {
         let table = AssistPipelinesTable()
@@ -45,28 +56,14 @@ struct DatabaseTableProtocolTests {
         #expect(Set(table.definedColumns) == Set(expectedColumns))
     }
 
-    @Test("AppEntityRegistryListForDisplayTable conforms to DatabaseTableProtocol")
-    func appEntityRegistryListForDisplayTableConformance() throws {
-        let table = AppEntityRegistryListForDisplayTable()
-        #expect(table.tableName == GRDBDatabaseTable.appEntityRegistryListForDisplay.rawValue)
+    @Test("DisplayEntityRegistryTable conforms to DatabaseTableProtocol")
+    func displayEntityRegistryTableConformance() throws {
+        let table = DisplayEntityRegistryTable()
+        #expect(table.tableName == GRDBDatabaseTable.displayEntityRegistry.rawValue)
         #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
 
-        let expectedColumns = DatabaseTables.AppEntityRegistryListForDisplay.allCases.map(\.rawValue)
+        let expectedColumns = DatabaseTables.DisplayEntityRegistry.allCases.map(\.rawValue)
         #expect(Set(table.definedColumns) == Set(expectedColumns))
-    }
-
-    @Test("AppEntityRegistryTable conforms to DatabaseTableProtocol")
-    func appEntityRegistryTableConformance() throws {
-        let table = AppEntityRegistryTable()
-        #expect(table.tableName == GRDBDatabaseTable.entityRegistry.rawValue)
-        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
-
-        // Note: AppEntityRegistryTable filters out .id from definedColumns
-        let expectedColumns = DatabaseTables.EntityRegistry.allCases
-            .filter { $0 != .id }
-            .map(\.rawValue)
-        #expect(Set(table.definedColumns) == Set(expectedColumns))
-        #expect(!table.definedColumns.contains("id"), "definedColumns should not contain 'id'")
     }
 
     @Test("AppDeviceRegistryTable conforms to DatabaseTableProtocol")
@@ -123,16 +120,6 @@ struct DatabaseTableProtocolTests {
         #expect(Set(table.definedColumns) == Set(expectedColumns))
     }
 
-    @Test("CameraListConfigurationTable conforms to DatabaseTableProtocol")
-    func cameraListConfigurationTableConformance() throws {
-        let table = CameraListConfigurationTable()
-        #expect(table.tableName == GRDBDatabaseTable.cameraListConfiguration.rawValue)
-        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
-
-        let expectedColumns = DatabaseTables.CameraListConfiguration.allCases.map(\.rawValue)
-        #expect(Set(table.definedColumns) == Set(expectedColumns))
-    }
-
     @Test("AssistConfigurationTable conforms to DatabaseTableProtocol")
     func assistConfigurationTableConformance() throws {
         let table = AssistConfigurationTable()
@@ -143,10 +130,50 @@ struct DatabaseTableProtocolTests {
         #expect(Set(table.definedColumns) == Set(expectedColumns))
     }
 
-    @Test("All 14 tables conform to DatabaseTableProtocol")
+    @Test("VoiceToolsServerConfigurationTable conforms to DatabaseTableProtocol")
+    func voiceToolsServerConfigurationTableConformance() throws {
+        let table = VoiceToolsServerConfigurationTable()
+        #expect(table.tableName == GRDBDatabaseTable.voiceToolsServerConfiguration.rawValue)
+        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
+
+        let expectedColumns = DatabaseTables.VoiceToolsServerConfiguration.allCases.map(\.rawValue)
+        #expect(Set(table.definedColumns) == Set(expectedColumns))
+    }
+
+    @Test("ServerInfoMirrorTable conforms to DatabaseTableProtocol")
+    func serverInfoMirrorTableConformance() throws {
+        let table = ServerInfoMirrorTable()
+        #expect(table.tableName == GRDBDatabaseTable.serverInfoMirror.rawValue)
+        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
+
+        let expectedColumns = DatabaseTables.ServerInfoMirror.allCases.map(\.rawValue)
+        #expect(Set(table.definedColumns) == Set(expectedColumns))
+    }
+
+    @Test("MacToolbarConfigTable conforms to DatabaseTableProtocol")
+    func macToolbarConfigTableConformance() throws {
+        let table = MacToolbarConfigTable()
+        #expect(table.tableName == GRDBDatabaseTable.macToolbarConfig.rawValue)
+        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
+
+        let expectedColumns = DatabaseTables.MacToolbarConfig.allCases.map(\.rawValue)
+        #expect(Set(table.definedColumns) == Set(expectedColumns))
+    }
+
+    @Test("AllowedTagTable conforms to DatabaseTableProtocol")
+    func allowedTagTableConformance() throws {
+        let table = AllowedTagTable()
+        #expect(table.tableName == GRDBDatabaseTable.allowedTags.rawValue)
+        #expect(!table.definedColumns.isEmpty, "definedColumns should not be empty")
+
+        let expectedColumns = DatabaseTables.AllowedTag.allCases.map(\.rawValue)
+        #expect(Set(table.definedColumns) == Set(expectedColumns))
+    }
+
+    @Test("All 34 tables conform to DatabaseTableProtocol")
     func allTablesConformToProtocol() throws {
         let tables = DatabaseQueue.tables()
-        #expect(tables.count == 14, "Should have exactly 14 tables")
+        #expect(tables.count == 34, "Should have exactly 34 tables")
 
         for table in tables {
             // Verify each table has a non-empty tableName

@@ -1,134 +1,221 @@
 import Shared
 import SwiftUI
-import UIKit
 
+/// Full-screen connection/re-authentication empty state, used by the recovered-server re-authentication
+/// flow. The web view path renders the same content (`WebViewEmptyStateHeader`, `WebViewEmptyStateIcon`,
+/// `WebViewEmptyStateMessage`, `WebViewEmptyStateActionButtons`) inside `HomeAssistantStandByView`.
 struct WebViewEmptyStateView: View {
-    @Environment(\.safeAreaInsets) private var safeAreaInsets
-
-    @State private var showCloseButton = false
+    let style: WebViewEmptyStateStyle
     let server: Server
+    let isLoading: Bool
+    let showsErrorDetailsButton: Bool
+    let availableReauthURLTypes: [ConnectionInfo.URLType]
     let retryAction: (() -> Void)?
     let settingsAction: (() -> Void)?
+    let errorDetailsAction: (() -> Void)?
+    let reauthAction: ((ConnectionInfo.URLType) -> Void)?
+    let recoveredServerReauthAction: ((ConnectionInfo.URLType, @escaping (Swift.Result<Void, Error>) -> Void) -> Void)?
+    let clientCertificateAction: (() -> Void)?
+    let serverSelectionAction: ((Server) -> Void)?
     let dismissAction: (() -> Void)?
 
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            content
-            header
-        }
-        .ignoresSafeArea()
-    }
-
-    private var header: some View {
-        Group {
-            serverSelection
-            ModalCloseButton {
-                dismissAction?()
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-        .padding()
-        // This is needed alongside with the ignores safe area below because
-        // this view is added as a subview to the WebView
-        .offset(x: 0, y: safeAreaInsets.top)
-    }
-
-    private var content: some View {
-        VStack(spacing: DesignSystem.Spaces.two) {
-            Image(.logo)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 80, height: 80)
-                .foregroundColor(.accentColor)
-            Text(L10n.WebView.EmptyState.title)
-                .font(.title2)
-                .fontWeight(.semibold)
-            Text(L10n.WebView.EmptyState.body)
-                .font(.callout)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, DesignSystem.Spaces.two)
-            VStack(spacing: DesignSystem.Spaces.one) {
-                Button(action: {
-                    retryAction?()
-                }) {
-                    Text(L10n.WebView.EmptyState.retryButton)
-                }
-                .buttonStyle(.primaryButton)
-                Button(action: {
-                    settingsAction?()
-                }) {
-                    Text(L10n.WebView.EmptyState.openSettingsButton)
-                }
-                .buttonStyle(.secondaryButton)
-            }
-            .frame(maxWidth: Sizes.maxWidthForLargerScreens)
-            .padding(.horizontal, DesignSystem.Spaces.two)
-            .padding(.top)
-        }
-        .padding(DesignSystem.Spaces.three)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(uiColor: .systemBackground))
-    }
-
-    @ViewBuilder
-    private var serverSelection: some View {
-        if Current.servers.all.count > 1 {
-            HStack {
-                Spacer()
-                ServerPickerView(server: server)
-                #if targetEnvironment(macCatalyst)
-                    .padding()
-                #endif
-                    // Using .secondarySystemBackground to visually distinguish the server selection view
-                    .background(Color(uiColor: .secondarySystemBackground))
-                    .clipShape(Capsule())
-                Spacer()
-            }
-        }
-    }
-}
-
-#Preview {
-    WebViewEmptyStateView(server: ServerFixture.standard) {} settingsAction: {} dismissAction: {}
-}
-
-final class WebViewEmptyStateWrapperView: UIView {
-    private let hostingController: UIHostingController<WebViewEmptyStateView>
-    private let server: Server
-
     init(
+        style: WebViewEmptyStateStyle,
         server: Server,
+        isLoading: Bool = false,
+        showsErrorDetailsButton: Bool = false,
+        availableReauthURLTypes: [ConnectionInfo.URLType] = [],
         retryAction: (() -> Void)? = nil,
         settingsAction: (() -> Void)? = nil,
+        errorDetailsAction: (() -> Void)? = nil,
+        reauthAction: ((ConnectionInfo.URLType) -> Void)? = nil,
+        recoveredServerReauthAction: (
+            (ConnectionInfo.URLType, @escaping (Swift.Result<Void, Error>) -> Void) -> Void
+        )? =
+            nil,
+        clientCertificateAction: (() -> Void)? = nil,
+        serverSelectionAction: ((Server) -> Void)? = nil,
         dismissAction: (() -> Void)? = nil
     ) {
+        self.style = style
         self.server = server
-        let swiftUIView = WebViewEmptyStateView(
-            server: server,
-            retryAction: retryAction,
-            settingsAction: settingsAction,
-            dismissAction: dismissAction
+        self.isLoading = isLoading
+        self.showsErrorDetailsButton = showsErrorDetailsButton
+        self.availableReauthURLTypes = availableReauthURLTypes
+        self.retryAction = retryAction
+        self.settingsAction = settingsAction
+        self.errorDetailsAction = errorDetailsAction
+        self.reauthAction = reauthAction
+        self.recoveredServerReauthAction = recoveredServerReauthAction
+        self.clientCertificateAction = clientCertificateAction
+        self.serverSelectionAction = serverSelectionAction
+        self.dismissAction = dismissAction
+    }
+
+    var body: some View {
+        VStack(spacing: DesignSystem.Spaces.three) {
+            WebViewEmptyStateIcon(style: style)
+            WebViewEmptyStateMessage(
+                style: style,
+                server: server,
+                complementaryMessageAction: { settingsAction?() }
+            )
+            Spacer()
+        }
+        .padding(.horizontal, DesignSystem.Spaces.three)
+        .padding(.top, DesignSystem.Spaces.five)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemBackground))
+        .safeAreaInset(edge: .top) {
+            WebViewEmptyStateHeader(
+                style: style,
+                server: server,
+                isLoading: isLoading,
+                showsServerSelection: style.showsServerPicker && Current.servers.all.count > 1,
+                showsErrorDetailsButton: canShowErrorDetailsButton,
+                settingsAction: { settingsAction?() },
+                serverSelectionAction: selectServer,
+                dismissAction: { dismissAction?() }
+            )
+        }
+        .safeAreaInset(edge: .bottom) {
+            WebViewEmptyStateActionButtons(
+                style: style,
+                availableReauthURLTypes: availableReauthURLTypes,
+                showsErrorDetailsButton: canShowErrorDetailsButton,
+                retryAction: { retryAction?() },
+                settingsAction: { settingsAction?() },
+                errorDetailsAction: { errorDetailsAction?() },
+                reauthAction: { reauthAction?($0) },
+                recoveredServerReauthAction: recoveredServerReauthAction,
+                clientCertificateAction: { clientCertificateAction?() }
+            )
+        }
+    }
+
+    private var canShowErrorDetailsButton: Bool {
+        style == .disconnected && showsErrorDetailsButton && errorDetailsAction != nil
+    }
+
+    private func selectServer(_ server: Server) {
+        if let serverSelectionAction {
+            serverSelectionAction(server)
+        } else {
+            Current.sceneManager.appCoordinator.done { coordinator in
+                coordinator.activate(server: server)
+            }
+        }
+    }
+}
+
+#Preview("Disconnected") {
+    WebViewEmptyStatePreview.view(style: .disconnected)
+}
+
+#Preview("Disconnected Loading") {
+    WebViewEmptyStatePreview.view(style: .disconnected, isLoading: true)
+}
+
+#Preview("Disconnected With Error Details") {
+    WebViewEmptyStatePreview.view(
+        style: .disconnected,
+        showsErrorDetailsButton: true,
+        errorDetailsAction: {}
+    )
+}
+
+#Preview("Unauthenticated") {
+    WebViewEmptyStatePreview.view(
+        style: .unauthenticated,
+        availableReauthURLTypes: [.external],
+        reauthAction: { _ in }
+    )
+}
+
+#Preview("Unauthenticated Multiple URLs") {
+    WebViewEmptyStatePreview.view(
+        style: .unauthenticated,
+        availableReauthURLTypes: [.remoteUI, .external, .internal],
+        reauthAction: { _ in }
+    )
+}
+
+#Preview("Logged Out") {
+    WebViewEmptyStatePreview.view(
+        style: .loggedOut,
+        availableReauthURLTypes: [.external],
+        reauthAction: { _ in }
+    )
+}
+
+#Preview("Client Certificate Required") {
+    WebViewEmptyStatePreview.view(
+        style: .clientCertificateRequired,
+        clientCertificateAction: {}
+    )
+}
+
+#Preview("Client Certificate Rejected") {
+    WebViewEmptyStatePreview.view(
+        style: .clientCertificateRejected,
+        clientCertificateAction: {}
+    )
+}
+
+#Preview("Recovered Server Reauthentication") {
+    WebViewEmptyStatePreview.view(
+        style: .recoveredServerNeedingReauthentication,
+        availableReauthURLTypes: [.remoteUI, .external],
+        recoveredServerReauthAction: { _, completion in
+            completion(.success(()))
+        }
+    )
+}
+
+#Preview("Recovered Server Reauthentication Dark") {
+    WebViewEmptyStatePreview.view(
+        style: .recoveredServerNeedingReauthentication,
+        availableReauthURLTypes: [.remoteUI, .external],
+        recoveredServerReauthAction: { _, completion in
+            completion(.failure(NSError(
+                domain: "Preview",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Reauthentication failed."]
+            )))
+        }
+    )
+    .preferredColorScheme(.dark)
+}
+
+/// Builds the previews' configurations; shared with the snapshot tests so they render the same thing.
+enum WebViewEmptyStatePreview {
+    static func view(
+        style: WebViewEmptyStateStyle,
+        isLoading: Bool = false,
+        showsErrorDetailsButton: Bool = false,
+        availableReauthURLTypes: [ConnectionInfo.URLType] = [],
+        errorDetailsAction: (() -> Void)? = nil,
+        reauthAction: ((ConnectionInfo.URLType) -> Void)? = nil,
+        recoveredServerReauthAction: ((
+            ConnectionInfo.URLType,
+            @escaping (Swift.Result<Void, Error>) -> Void
+        ) -> Void)? = nil,
+        clientCertificateAction: (() -> Void)? = nil
+    ) -> some View {
+        WebViewEmptyStateView(
+            style: style,
+            server: ServerFixture.standard,
+            isLoading: isLoading,
+            showsErrorDetailsButton: showsErrorDetailsButton,
+            availableReauthURLTypes: availableReauthURLTypes,
+            retryAction: {},
+            settingsAction: {},
+            errorDetailsAction: errorDetailsAction,
+            reauthAction: reauthAction,
+            recoveredServerReauthAction: recoveredServerReauthAction,
+            clientCertificateAction: clientCertificateAction,
+            serverSelectionAction: { _ in },
+            dismissAction: {}
         )
-        self.hostingController = UIHostingController(rootView: swiftUIView)
-        super.init(frame: .zero)
-        setup()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setup() {
-        hostingController.view.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(hostingController.view)
-        NSLayoutConstraint.activate([
-            hostingController.view.topAnchor.constraint(equalTo: topAnchor),
-            hostingController.view.bottomAnchor.constraint(equalTo: bottomAnchor),
-            hostingController.view.leadingAnchor.constraint(equalTo: leadingAnchor),
-            hostingController.view.trailingAnchor.constraint(equalTo: trailingAnchor),
-        ])
-        backgroundColor = .clear
     }
 }

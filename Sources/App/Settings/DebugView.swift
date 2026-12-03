@@ -1,5 +1,5 @@
+import CoreLocation
 import PromiseKit
-import RealmSwift
 import SFSafeSymbols
 import Shared
 import SwiftUI
@@ -7,9 +7,18 @@ import WebKit
 import XCGLogger
 
 struct DebugView: View {
-    @State private var showShareSheet = false
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.appSettingsPresenter) private var appSettingsPresenter
+
+    @State private var logsShare: ShareWrapper?
     @State private var logsURL: URL?
     @State private var tapsOnCasitaLogo = 0
+    @State private var showDeleteKeychainAlert = false
+    @State private var deleteKeychainConfirmationText = ""
+    @State private var deleteKeychainErrorMessage: String?
+    @State private var showDeleteKeychainError = false
+    @State private var showDeleteKeychainRestartAlert = false
 
     private let feedbackGenerator = UINotificationFeedbackGenerator()
 
@@ -17,12 +26,28 @@ struct DebugView: View {
     @State private var loadingLogs = false
     @State private var loadingCleaningWebCache = false
     @State private var loadingResetApp = false
+    @State private var resetAppToastMessage = ""
+    @State private var resetAppToastProgress = 0
 
     // Alerts
     @State private var showDeleteEntitiesAlert = false
+    @State private var showClearWebCacheAlert = false
     @State private var showResetAppAlert = false
+    @State private var showClearAllowedTagsAlert = false
+    @State private var showSimulateRestoredDeviceDialog = false
     @State private var watchSyncErrorMessage: String?
     @State private var showWatchSyncError = false
+
+    private static let resetAppToastID = "debug-reset-app"
+
+    private static let deleteKeychainDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
     var body: some View {
         List {
@@ -31,68 +56,6 @@ struct DebugView: View {
                 title: L10n.Settings.Debugging.Header.title,
                 subtitle: L10n.Settings.Debugging.Header.subtitle
             )
-
-            Section {
-                Button(action: {
-                    if let url = Current.Log.archiveURL() {
-                        logsURL = url
-                        if Current.isCatalyst {
-                            if let url = Current.Log.archiveURL() {
-                                URLOpener.shared.open(url, options: [:], completionHandler: nil)
-                            }
-                        } else {
-                            loadingLogs = true
-                            showShareSheet = true
-                        }
-                    } else {
-                        Current.Log.error("Logs archive URL not available")
-                    }
-                }, label: {
-                    linkContent(
-                        image: .init(systemSymbol: .filemenuAndSelection),
-                        title: Current.isCatalyst ? L10n.Settings.Developer.ShowLogFiles.title : L10n.Settings.Developer
-                            .ExportLogFiles.title,
-                        showProgressView: loadingLogs
-                    )
-                })
-            }
-            .sheet(isPresented: .init(get: { showShareSheet && logsURL != nil }, set: { showShareSheet = $0 })) {
-                if let logsURL {
-                    ActivityViewController(shareWrapper: .init(url: logsURL))
-                        .onAppear {
-                            loadingLogs = false
-                        }
-                        .onDisappear {
-                            do {
-                                try FileManager.default.removeItem(at: logsURL)
-                            } catch {
-                                Current.Log.error("Error deleting logs file: \(error)")
-                            }
-                        }
-                }
-            }
-
-            if #available(iOS 17, *), !Current.isCatalyst {
-                Section {
-                    NavigationLink {
-                        ThreadCredentialsManagementView()
-                    } label: {
-                        linkContent(
-                            image: Image(
-                                uiImage: Asset.thread.image.withRenderingMode(
-                                    .alwaysTemplate
-                                )
-                            ),
-                            title: L10n.SettingsDetails.Thread.title,
-                            imageSize: 22
-                        )
-                    }
-                } footer: {
-                    Text(
-                        L10n.Settings.Debugging.Thread.footer
-                    )
-                }
-            }
 
             Section {
                 NavigationLink {
@@ -111,11 +74,51 @@ struct DebugView: View {
                 }
 
                 NavigationLink {
-                    DatabaseExplorerView()
+                    NotificationDebugView()
                 } label: {
                     linkContent(
-                        image: .init(systemSymbol: .tablecells),
-                        title: L10n.Settings.DatabaseExplorer.title
+                        image: .init(systemSymbol: .bell),
+                        title: L10n.SettingsDetails.Notifications.title
+                    )
+                }
+
+                NavigationLink {
+                    ImportExportConfigurationView()
+                } label: {
+                    linkContent(
+                        image: .init(systemSymbol: .arrowLeftArrowRight),
+                        title: L10n.Settings.Debugging.ConfigurationTransfer.title
+                    )
+                }
+
+                NavigationLink {
+                    ManageStorageView(viewModel: ManageStorageViewModel())
+                } label: {
+                    linkContent(
+                        image: .init(systemSymbol: .internaldrive),
+                        title: L10n.Settings.Debugging.ManageStorage.title
+                    )
+                }
+
+                if #available(iOS 17, *), !Current.isCatalyst {
+                    NavigationLink {
+                        ThreadCredentialsManagementView()
+                    } label: {
+                        linkContent(
+                            image: Image(
+                                uiImage: Asset.thread.image.withRenderingMode(
+                                    .alwaysTemplate
+                                )
+                            ),
+                            title: L10n.SettingsDetails.Thread.title,
+                            imageSize: 22
+                        )
+                    }
+                }
+            } footer: {
+                if #available(iOS 17, *), !Current.isCatalyst {
+                    Text(
+                        L10n.Settings.Debugging.Thread.footer
                     )
                 }
             }
@@ -138,6 +141,87 @@ struct DebugView: View {
                 developerSection
             }
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    exportLogs()
+                } label: {
+                    if loadingLogs {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                    } else {
+                        Text(
+                            Current.isCatalyst ? L10n.Settings.Developer.ShowLogFiles.title : L10n.Settings.Developer
+                                .ExportLogFiles.title
+                        )
+                    }
+                }
+            }
+        }
+        .shareSheet(item: $logsShare) {
+            guard let logsURL else { return }
+            do {
+                try FileManager.default.removeItem(at: logsURL)
+            } catch {
+                Current.Log.error("Error deleting logs file: \(error)")
+            }
+        }
+        .modifier(deleteKeychainAlert)
+        .alert(deleteKeychainErrorMessage ?? L10n.errorLabel, isPresented: $showDeleteKeychainError) {
+            Button(L10n.okLabel, role: .cancel) {
+                deleteKeychainErrorMessage = nil
+            }
+        } message: {
+            Text(deleteKeychainErrorMessage ?? "")
+        }
+        .alert(L10n.Settings.Debugging.KeychainRestartRequired.title, isPresented: $showDeleteKeychainRestartAlert) {
+            Button(L10n.okLabel) {
+                forceAppRestartAfterKeychainDeletion()
+            }
+        } message: {
+            Text(L10n.Settings.Debugging.KeychainRestartRequired.message)
+        }
+        .listTopContentMargin()
+    }
+
+    private func forceAppRestartAfterKeychainDeletion() {
+        #if DEBUG
+        Current.Log.info("Crashing app after full keychain deletion to force restart")
+        fatalError("Intentional crash after full keychain deletion to force app restart")
+        #else
+        Current.Log.warning("Full keychain deletion completed; app restart is required")
+        #endif
+    }
+
+    private func exportLogs() {
+        guard let url = Current.Log.archiveURL() else {
+            Current.Log.error("Logs archive URL not available")
+            return
+        }
+
+        logsURL = url
+        if Current.isCatalyst {
+            URLOpener.shared.open(url, options: [:], completionHandler: nil)
+        } else {
+            loadingLogs = false
+            logsShare = ShareWrapper(url: url)
+        }
+    }
+
+    private var deleteKeychainAlert: some ViewModifier {
+        DeleteKeychainAlertModifier(
+            isPresented: $showDeleteKeychainAlert,
+            confirmationText: $deleteKeychainConfirmationText,
+            errorMessage: $deleteKeychainErrorMessage,
+            showError: $showDeleteKeychainError,
+            currentConfirmationDate: currentConfirmationDate,
+            feedbackGenerator: feedbackGenerator,
+            onDeleteSuccess: {
+                DispatchQueue.main.async {
+                    showDeleteKeychainRestartAlert = true
+                }
+            }
+        )
     }
 
     private func linkContent(
@@ -172,17 +256,15 @@ struct DebugView: View {
                 showDeleteEntitiesAlert = true
             } label: {
                 linkContent(
-                    image: .init(systemSymbol: .deleteBackwardFill),
-                    title: L10n.Debug.Reset.EntitiesDatabase.title,
+                    image: .init(systemSymbol: .tablecells),
+                    title: L10n.Settings.Debugging.CachedEntityData.title,
                     iconColor: .red,
                     textColor: .red
                 )
             }
-            .alert(L10n.Alert.Confirmation.Generic.title, isPresented: $showDeleteEntitiesAlert) {
-                Button(role: .cancel, action: { /* no-op */ }) {
-                    Text(verbatim: L10n.cancelLabel)
-                }
-                Button(role: .destructive, action: {
+            .alert(L10n.Settings.Debugging.CachedEntityData.alertTitle, isPresented: $showDeleteEntitiesAlert) {
+                Button(L10n.cancelLabel, role: .cancel) {}
+                Button(L10n.Settings.Debugging.CachedEntityData.deleteButton, role: .destructive) {
                     do {
                         _ = try Current.database().write { db in
                             try HAAppEntity.deleteAll(db)
@@ -191,24 +273,35 @@ struct DebugView: View {
                     } catch {
                         Current.Log.error("Failed to reset app entities, error: \(error)")
                     }
-                }) {
-                    Text(verbatim: L10n.yesLabel)
                 }
             } message: {
-                Text(verbatim: L10n.Alert.Confirmation.DeleteEntities.message)
+                Text(
+                    L10n.Settings.Debugging.CachedEntityData.message
+                )
             }
+
             Button {
-                loadingCleaningWebCache = true
-                Current.websiteDataStoreHandler.cleanCache {
-                    loadingCleaningWebCache = false
-                }
+                showClearWebCacheAlert = true
             } label: {
                 linkContent(
-                    image: .init(systemSymbol: .deleteBackwardFill),
-                    title: L10n.Settings.ResetSection.ResetWebCache.title,
+                    image: .init(systemSymbol: .globe),
+                    title: L10n.Settings.Debugging.ClearWebCache.title,
                     iconColor: .red,
                     textColor: .red,
                     showProgressView: loadingCleaningWebCache
+                )
+            }
+            .alert(L10n.Settings.Debugging.ClearWebCache.alertTitle, isPresented: $showClearWebCacheAlert) {
+                Button(L10n.cancelLabel, role: .cancel) {}
+                Button(L10n.Settings.Debugging.ClearWebCache.clearButton, role: .destructive) {
+                    loadingCleaningWebCache = true
+                    Current.websiteDataStoreHandler.cleanCache {
+                        loadingCleaningWebCache = false
+                    }
+                }
+            } message: {
+                Text(
+                    L10n.Settings.Debugging.ClearWebCache.message
                 )
             }
 
@@ -216,26 +309,22 @@ struct DebugView: View {
                 showResetAppAlert = true
             } label: {
                 linkContent(
-                    image: .init(systemSymbol: .deleteBackwardFill),
-                    title: L10n.Settings.ResetSection.ResetApp.title,
+                    image: .init(systemSymbol: .exclamationmarkTriangle),
+                    title: L10n.Settings.Debugging.ResetApp.title,
                     iconColor: .red,
                     textColor: .red,
                     showProgressView: loadingResetApp
                 )
             }
-            .alert(L10n.Alert.Confirmation.Generic.title, isPresented: $showResetAppAlert) {
-                Button(role: .cancel, action: { /* no-op */ }) {
-                    Text(verbatim: L10n.cancelLabel)
-                }
-                Button(role: .destructive, action: {
+            .alert(L10n.Settings.Debugging.ResetApp.alertTitle, isPresented: $showResetAppAlert) {
+                Button(L10n.cancelLabel, role: .cancel) {}
+                Button(L10n.Settings.Debugging.ResetApp.deleteButton, role: .destructive) {
                     Task {
                         await resetApp()
                     }
-                }) {
-                    Text(verbatim: L10n.yesLabel)
                 }
             } message: {
-                Text(verbatim: L10n.Settings.ResetSection.ResetAlert.title)
+                Text(L10n.Settings.Debugging.ResetApp.message)
             }
 
         } footer: {
@@ -243,16 +332,112 @@ struct DebugView: View {
         }
     }
 
-    private var developerSection: some View {
+    private var carPlayDebugSection: some View {
+        NavigationLink {
+            CarPlayDebugSettingsView()
+        } label: {
+            linkContent(
+                image: .init(systemSymbol: .carFill),
+                title: L10n.CarPlay.Debug.Settings.rowTitle
+            )
+        }
+    }
+
+    static var notifyOnLocalPushStateChangesBinding: Binding<Bool> {
+        .init(
+            get: { Current.settingsStore.notifyOnLocalPushStateChanges },
+            set: { Current.settingsStore.notifyOnLocalPushStateChanges = $0 }
+        )
+    }
+
+    static var holdPrivateWebRTCCandidatesBinding: Binding<Bool> {
+        .init(
+            get: { Current.settingsStore.holdPrivateWebRTCCandidates },
+            set: { Current.settingsStore.holdPrivateWebRTCCandidates = $0 }
+        )
+    }
+
+    static var showCameraStreamTypeBadgeBinding: Binding<Bool> {
+        .init(
+            get: { Current.settingsStore.showCameraStreamTypeBadge },
+            set: { Current.settingsStore.showCameraStreamTypeBadge = $0 }
+        )
+    }
+
+    static let regionEnterMaximumFuzzDistanceOptions: [CLLocationDistance] = [50, 100, 250, 500, 1000, 2000]
+
+    static var regionEnterMaximumFuzzDistanceBinding: Binding<CLLocationDistance> {
+        .init(
+            get: { Current.settingsStore.regionEnterMaximumFuzzDistance },
+            set: { Current.settingsStore.regionEnterMaximumFuzzDistance = $0 }
+        )
+    }
+
+    static func regionEnterMaximumFuzzDistanceRow(_ metres: CLLocationDistance) -> some View {
+        Text(verbatim: "\(Int(metres))m").tag(metres)
+    }
+
+    static func regionEnterMaximumFuzzDistanceRows() -> some View {
+        ForEach(regionEnterMaximumFuzzDistanceOptions, id: \.self, content: regionEnterMaximumFuzzDistanceRow)
+    }
+
+    var developerSection: some View {
         Section {
-            Toggle("Toasts handled by the app", isOn: Binding(
-                get: { Current.settingsStore.toastsHandledByApp },
-                set: { Current.settingsStore.toastsHandledByApp = $0 }
-            ))
+            NavigationLink {
+                ComponentsLibraryView()
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .paintpalette),
+                    title: L10n.Settings.Debugging.ComponentsLibrary.title
+                )
+            }
+
+            NavigationLink {
+                MediaTypesRequiringUserActionForPlaybackView()
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .speakerWave2Fill),
+                    title: L10n.Settings.Debugging.MediaPlayback.title
+                )
+            }
+
+            NavigationLink {
+                DatabaseExplorerView()
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .tablecells),
+                    title: L10n.Settings.DatabaseExplorer.title
+                )
+            }
+
+            NavigationLink {
+                CalendarsDebugServerListView()
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .calendar),
+                    title: L10n.Settings.Debugging.Calendars.title
+                )
+            }
+
+            #if DEBUG
+            NavigationLink {
+                KeychainExplorerView()
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .key),
+                    title: L10n.Settings.Debugging.KeychainExplorer.title
+                )
+            }
+            #endif
+
+            carPlayDebugSection
+
             Button {
-                if let syncError = HomeAssistantAPI.SyncWatchContext() {
-                    watchSyncErrorMessage = syncError.localizedDescription
-                    showWatchSyncError = true
+                Task { @MainActor in
+                    if let syncError = await HomeAssistantAPI.SyncWatchContext() {
+                        watchSyncErrorMessage = syncError.localizedDescription
+                        showWatchSyncError = true
+                    }
                 }
             } label: {
                 linkContent(
@@ -266,15 +451,6 @@ struct DebugView: View {
                 }
             } message: {
                 Text(watchSyncErrorMessage.orEmpty)
-            }
-
-            Button {
-                copyRealm()
-            } label: {
-                linkContent(
-                    image: .init(systemSymbol: .docOnDoc),
-                    title: L10n.Settings.Developer.CopyRealm.title
-                )
             }
 
             Button {
@@ -304,6 +480,62 @@ struct DebugView: View {
                 )
             }
 
+            Button {
+                showClearAllowedTagsAlert = true
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .tag),
+                    title: L10n.Settings.Debugging.ClearAllowedTags.title,
+                    iconColor: .red,
+                    textColor: .red
+                )
+            }
+            .alert(L10n.Settings.Debugging.ClearAllowedTags.alertTitle, isPresented: $showClearAllowedTagsAlert) {
+                Button(L10n.cancelLabel, role: .cancel) {}
+                Button(L10n.Settings.Debugging.ClearAllowedTags.clearButton, role: .destructive) {
+                    AllowedTag.clearAll()
+                }
+            } message: {
+                Text(
+                    L10n.Settings.Debugging.ClearAllowedTags.message
+                )
+            }
+
+            Button {
+                deleteKeychainConfirmationText = ""
+                showDeleteKeychainAlert = true
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .key),
+                    title: L10n.Settings.Debugging.DeleteSavedCredentials.title,
+                    iconColor: .red,
+                    textColor: .red
+                )
+            }
+
+            if !Current.isCatalyst {
+                Button(action: { showSimulateRestoredDeviceDialog = true }) {
+                    linkContent(
+                        image: .init(systemSymbol: .iphoneAndArrowForward),
+                        title: L10n.Settings.Debugging.SimulateRestoredDevice.title
+                    )
+                }
+                .confirmationDialog(
+                    L10n.Settings.Debugging.SimulateRestoredDevice.alertTitle,
+                    isPresented: $showSimulateRestoredDeviceDialog,
+                    titleVisibility: .visible
+                ) {
+                    Button(
+                        L10n.Settings.Debugging.SimulateRestoredDevice.confirmButton,
+                        role: .destructive,
+                        action: simulateRestoredDevice
+                    )
+                    Button(L10n.cancelLabel, role: .cancel) {}
+                } message: {
+                    Text(L10n.Settings.Debugging.SimulateRestoredDevice.message)
+                }
+            }
+
             Toggle(isOn: .init(get: {
                 prefs.bool(forKey: XCGLogger.shouldNotifyUserDefaultsKey)
             }, set: { newValue in
@@ -321,8 +553,48 @@ struct DebugView: View {
             }, set: { newValue in
                 Current.settingsStore.receiveDebugNotifications = newValue
             })) {
-                Text("Receive debug notifications")
+                Text(L10n.Settings.Debugging.ReceiveDebugNotifications.title)
             }
+
+            Toggle(isOn: Self.notifyOnLocalPushStateChangesBinding) {
+                Text(L10n.Settings.Debugging.NotifyLocalPushStateChanges.title)
+            }
+
+            Toggle(isOn: Self.holdPrivateWebRTCCandidatesBinding) {
+                Text(L10n.Settings.Debugging.HoldPrivateWebrtcCandidates.title)
+            }
+
+            Toggle(isOn: Self.showCameraStreamTypeBadgeBinding) {
+                Text(L10n.Settings.Debugging.ShowCameraStreamTypeBadge.title)
+            }
+
+            Picker(
+                L10n.Settings.Debugging.RegionEnterMaximumFuzzDistance.title,
+                selection: Self.regionEnterMaximumFuzzDistanceBinding,
+                content: Self.regionEnterMaximumFuzzDistanceRows
+            ).pickerStyle(.menu)
+
+            if !Current.isCatalyst, horizontalSizeClass == .compact {
+                Toggle(isOn: .init(get: {
+                    Current.settingsStore.webViewAlwaysBelowStatusBar
+                }, set: { newValue in
+                    Current.settingsStore.webViewAlwaysBelowStatusBar = newValue
+                })) {
+                    Text(L10n.Settings.Developer.WebViewBelowStatusBar.title)
+                }
+            }
+
+            Picker(selection: Binding(
+                get: { Current.settingsStore.webViewEmptyStateTimeout },
+                set: { Current.settingsStore.webViewEmptyStateTimeout = $0 }
+            )) {
+                ForEach([5, 10, 15, 20, 30, 60], id: \.self) { seconds in
+                    Text(verbatim: "\(seconds)s").tag(seconds)
+                }
+            } label: {
+                Text(L10n.Settings.Debugging.WebViewEmptyStateTimeout.title)
+            }
+            .pickerStyle(.menu)
 
         } header: {
             Text(verbatim: L10n.Settings.Developer.header)
@@ -331,34 +603,10 @@ struct DebugView: View {
         }
     }
 
-    private func copyRealm() {
-        guard let backupURL = Realm.backup() else {
-            fatalError("Unable to get Realm backup")
-        }
-        let containerRealmPath = Realm.Configuration.defaultConfiguration.fileURL!
-
-        Current.Log.verbose("Would copy from \(backupURL) to \(containerRealmPath)")
-
-        if FileManager.default.fileExists(atPath: containerRealmPath.path) {
-            do {
-                _ = try FileManager.default.removeItem(at: containerRealmPath)
-            } catch {
-                Current.Log.error("Error occurred, here are the details:\n \(error)")
-            }
-        }
-
-        do {
-            _ = try FileManager.default.copyItem(at: backupURL, to: containerRealmPath)
-        } catch let error as NSError {
-            // Catch fires here, with an NSError being thrown
-            Current.Log.error("Error occurred, here are the details:\n \(error)")
-        }
-
-        let msg = L10n.Settings.Developer.CopyRealm.Alert.message(
-            backupURL.path,
-            containerRealmPath.path
-        )
-        Current.Log.verbose(msg)
+    func simulateRestoredDevice() {
+        RegistrationOwnership().simulateRestoreFromAnotherDevice()
+        feedbackGenerator.notificationOccurred(.success)
+        dismissSettings()
     }
 
     private func sendMapNotification() {
@@ -433,30 +681,90 @@ struct DebugView: View {
         UNUserNotificationCenter.current().add(notificationRequest)
     }
 
+    private var currentConfirmationDate: String {
+        Self.deleteKeychainDateFormatter.string(from: Date())
+    }
+
+    @MainActor
     private func resetApp() async {
         loadingResetApp = true
+        resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.preparing
+        resetAppToastProgress = 0
+        let toastProgressTask = Task { @MainActor in
+            await showResetAppToastProgress()
+        }
+        async let minimumToastDuration: Void = wait(seconds: 3)
+
         Current.Log.verbose("Resetting app!")
 
         for api in Current.apis {
+            resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.revokingToken(api.server.info.name)
             await revokeToken(api: api)
+            resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.disconnecting(api.server.info.name)
             await wait(seconds: 13)
             api.connection.disconnect()
         }
-        for server in Current.servers.all {
-            Current.servers.remove(identifier: server.identifier)
+        resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.removingServers
+        let removedServerIdentifiers = Current.servers.all.map(\.identifier)
+        for identifier in removedServerIdentifiers {
+            Current.servers.remove(identifier: identifier)
         }
+        Current.resetAPICache(for: removedServerIdentifiers)
+        resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.clearingDatabases
         resetStores()
         setDefaults()
+        resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.resettingPushRegistration
         await resetPushID()
+        resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.finishing
+        await minimumToastDuration
+        toastProgressTask.cancel()
+        await toastProgressTask.value
+        hideResetAppToast()
         loadingResetApp = false
+        dismissSettings()
         Current.onboardingObservation.needed(.logout)
     }
 
+    @MainActor
+    private func showResetAppToastProgress() async {
+        while !Task.isCancelled {
+            showResetAppToast(
+                message: L10n.Settings.Debugging.ResetApp.Toast.progress(resetAppToastMessage, resetAppToastProgress)
+            )
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            resetAppToastProgress = min(resetAppToastProgress + 2, 98)
+        }
+    }
+
+    private func showResetAppToast(message: String) {
+        if #available(iOS 18, *) {
+            ToastPresenter.shared.show(
+                id: Self.resetAppToastID,
+                symbol: .exclamationmarkTriangle,
+                symbolForegroundStyle: (.white, .red),
+                title: L10n.Settings.Debugging.ResetApp.Toast.title,
+                message: message
+            )
+        }
+    }
+
+    private func hideResetAppToast() {
+        if #available(iOS 18, *) {
+            ToastPresenter.shared.hide(id: Self.resetAppToastID)
+        }
+    }
+
+    private func dismissSettings() {
+        appSettingsPresenter?.isSheetPresented = false
+        dismiss()
+    }
+
     private func wait(seconds: Int) async {
-        await Task.sleep(UInt64(seconds * 1_000_000_000))
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
     private func revokeToken(api: HomeAssistantAPI) async {
+        let activeURLString = await api.server.activeURL()?.absoluteString ?? "Uknown active URL"
         await withCheckedContinuation { continuation in
             api.tokenManager.revokeToken().pipe { result in
                 switch result {
@@ -465,7 +773,7 @@ struct DebugView: View {
                 case let .rejected(error):
                     Current.Log
                         .error(
-                            "Failed to revoke token for api \(api.server.info.name) \(api.server.info.connection.activeURL()?.absoluteString ?? "Uknown active URL"), error: \(error.localizedDescription)"
+                            "Failed to revoke token for api \(api.server.info.name) \(activeURLString), error: \(error.localizedDescription)"
                         )
                 }
                 continuation.resume()
@@ -488,6 +796,271 @@ struct DebugView: View {
     }
 }
 
+private struct MediaTypesRequiringUserActionForPlaybackView: View {
+    @State private var selectedMediaTypes: Set<SettingsStore.MediaTypeRequiringUserActionForPlayback>
+    @State private var showRestartAlert = false
+
+    init() {
+        _selectedMediaTypes = State(initialValue: Current.settingsStore.mediaTypesRequiringUserActionForPlayback)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(SettingsStore.MediaTypeRequiringUserActionForPlayback.allCases, id: \.self) { mediaType in
+                    Button {
+                        toggle(mediaType)
+                    } label: {
+                        HStack {
+                            Text(mediaType.title)
+                            Spacer()
+                            if selectedMediaTypes.contains(mediaType) {
+                                Image(systemSymbol: .checkmark)
+                                    .foregroundStyle(Color.haPrimary)
+                            }
+                        }
+                    }
+                    .foregroundStyle(Color(uiColor: .label))
+                }
+            } footer: {
+                Text(L10n.Settings.Debugging.MediaPlayback.footer)
+            }
+        }
+        .navigationTitle(L10n.Settings.Debugging.MediaPlayback.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .alert(L10n.Settings.Debugging.MediaPlayback.RestartRequired.title, isPresented: $showRestartAlert) {
+            Button(L10n.okLabel, role: .cancel) {}
+        } message: {
+            Text(L10n.Settings.Debugging.MediaPlayback.RestartRequired.message)
+        }
+    }
+
+    private func toggle(_ mediaType: SettingsStore.MediaTypeRequiringUserActionForPlayback) {
+        if selectedMediaTypes.contains(mediaType) {
+            selectedMediaTypes.remove(mediaType)
+        } else {
+            selectedMediaTypes.insert(mediaType)
+        }
+
+        Current.settingsStore.mediaTypesRequiringUserActionForPlayback = selectedMediaTypes
+        showRestartAlert = true
+    }
+}
+
+private struct CarPlayDebugSettingsView: View {
+    @State private var settings: CarPlayAssistDebugSettings
+    @State private var showResetConfirmation = false
+
+    init() {
+        _settings = State(initialValue: Current.settingsStore.carPlayAssistDebugSettings)
+    }
+
+    var body: some View {
+        List {
+            assistSessionSection
+            ttsPlaybackSection
+            ttsSessionSection
+            resetSection
+        }
+        .navigationTitle(L10n.CarPlay.Debug.Settings.navigationTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: settings) { updatedSettings in
+            Current.settingsStore.carPlayAssistDebugSettings = updatedSettings
+        }
+    }
+
+    private var assistSessionSection: some View {
+        Section {
+            Picker(L10n.CarPlay.Debug.Settings.AssistSession.audioCategory, selection: $settings.audioCategory) {
+                ForEach(CarPlayAssistAudioCategory.allCases, id: \.self) { category in
+                    Text(category.title).tag(category)
+                }
+            }
+
+            Picker(L10n.CarPlay.Debug.Settings.AssistSession.audioMode, selection: $settings.audioMode) {
+                ForEach(CarPlayAssistAudioMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+
+            Picker(
+                L10n.CarPlay.Debug.Settings.AssistSession.preferredSampleRate,
+                selection: $settings.preferredSampleRate
+            ) {
+                ForEach(CarPlayAssistPreferredSampleRate.allCases, id: \.self) { sampleRate in
+                    Text(sampleRate.title).tag(sampleRate)
+                }
+            }
+
+            Toggle(L10n.CarPlay.Debug.Settings.AssistSession.allowBluetoothHfp, isOn: $settings.allowBluetoothHFP)
+            Toggle(L10n.CarPlay.Debug.Settings.AssistSession.allowBluetoothA2dp, isOn: $settings.allowBluetoothA2DP)
+            Toggle(L10n.CarPlay.Debug.Settings.AssistSession.duckOthers, isOn: $settings.duckOthers)
+            Toggle(L10n.CarPlay.Debug.Settings.AssistSession.interruptSpokenAudio, isOn: $settings.interruptSpokenAudio)
+            Toggle(
+                L10n.CarPlay.Debug.Settings.AssistSession.recorderManagesAudioSession,
+                isOn: $settings.recorderManagesAudioSession
+            )
+            Toggle(
+                L10n.CarPlay.Debug.Settings.AssistSession.playRecordingIndicatorTone,
+                isOn: $settings.playRecordingIndicatorTone
+            )
+        } header: {
+            Text(L10n.CarPlay.Debug.Settings.AssistSession.title)
+        } footer: {
+            Text(L10n.CarPlay.Debug.Settings.AssistSession.footer)
+        }
+    }
+
+    private var ttsPlaybackSection: some View {
+        Section {
+            Picker(L10n.CarPlay.Debug.Settings.TtsPlayback.playbackStrategy, selection: $settings.ttsPlaybackStrategy) {
+                ForEach(CarPlayAssistTTSPlaybackStrategy.allCases, id: \.self) { strategy in
+                    Text(strategy.title).tag(strategy)
+                }
+            }
+
+            Picker(L10n.CarPlay.Debug.Settings.TtsPlayback.playbackDelay, selection: $settings.ttsPlaybackDelay) {
+                ForEach(CarPlayAssistPlaybackDelay.allCases, id: \.self) { delay in
+                    Text(delay.title).tag(delay)
+                }
+            }
+
+            Toggle(
+                L10n.CarPlay.Debug.Settings.TtsPlayback.avplayerWaitsToMinimizeStalling,
+                isOn: $settings.avPlayerAutomaticallyWaitsToMinimizeStalling
+            )
+        } header: {
+            Text(L10n.CarPlay.Debug.Settings.TtsPlayback.title)
+        } footer: {
+            Text(L10n.CarPlay.Debug.Settings.TtsPlayback.footer)
+        }
+    }
+
+    private var ttsSessionSection: some View {
+        Section {
+            Toggle(
+                L10n.CarPlay.Debug.Settings.TtsAudioSession.reconfigureBeforeTts,
+                isOn: $settings.ttsReconfigureAudioSession
+            )
+            Toggle(
+                L10n.CarPlay.Debug.Settings.TtsAudioSession.deactivateBeforeReconfigure,
+                isOn: $settings.ttsDeactivateBeforeReconfigure
+            )
+            Toggle(
+                L10n.CarPlay.Debug.Settings.TtsAudioSession.activateAudioSessionBeforePlay,
+                isOn: $settings.ttsActivateAudioSession
+            )
+
+            Picker(L10n.CarPlay.Debug.Settings.TtsAudioSession.category, selection: $settings.ttsCategory) {
+                ForEach(CarPlayAssistAudioCategory.allCases, id: \.self) { category in
+                    Text(category.title).tag(category)
+                }
+            }
+
+            Picker(L10n.CarPlay.Debug.Settings.TtsAudioSession.mode, selection: $settings.ttsMode) {
+                ForEach(CarPlayAssistAudioMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+
+            Toggle(L10n.CarPlay.Debug.Settings.TtsAudioSession.allowBluetoothHfp, isOn: $settings.ttsAllowBluetoothHFP)
+            Toggle(
+                L10n.CarPlay.Debug.Settings.TtsAudioSession.allowBluetoothA2dp,
+                isOn: $settings.ttsAllowBluetoothA2DP
+            )
+            Toggle(L10n.CarPlay.Debug.Settings.TtsAudioSession.duckOthers, isOn: $settings.ttsDuckOthers)
+            Toggle(
+                L10n.CarPlay.Debug.Settings.TtsAudioSession.interruptSpokenAudio,
+                isOn: $settings.ttsInterruptSpokenAudio
+            )
+        } header: {
+            Text(L10n.CarPlay.Debug.Settings.TtsAudioSession.title)
+        } footer: {
+            Text(L10n.CarPlay.Debug.Settings.TtsAudioSession.footer)
+        }
+    }
+
+    private var resetSection: some View {
+        Section {
+            Button(L10n.CarPlay.Debug.Settings.reset, role: .destructive) {
+                showResetConfirmation = true
+            }
+            .confirmationDialog(
+                L10n.Alert.Confirmation.Generic.title,
+                isPresented: $showResetConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button(L10n.CarPlay.Debug.Settings.reset, role: .destructive) {
+                    settings = .default
+                }
+                Button(L10n.cancelLabel, role: .cancel) {}
+            }
+        }
+    }
+}
+
+private struct DeleteKeychainAlertModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    @Binding var confirmationText: String
+    @Binding var errorMessage: String?
+    @Binding var showError: Bool
+
+    let currentConfirmationDate: String
+    let feedbackGenerator: UINotificationFeedbackGenerator
+    let onDeleteSuccess: () -> Void
+
+    func body(content: Content) -> some View {
+        content.alert(L10n.Settings.Debugging.DeleteSavedCredentials.alertTitle, isPresented: $isPresented) {
+            TextField(L10n.Settings.Debugging.DeleteKeychain.datePlaceholder, text: $confirmationText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            Button(L10n.cancelLabel, role: .cancel) {
+                confirmationText = ""
+            }
+            Button(L10n.Settings.Debugging.DeleteSavedCredentials.deleteButton, role: .destructive) {
+                guard confirmationText == currentConfirmationDate else {
+                    errorMessage = L10n.Settings.Debugging.DeleteKeychain.invalidDateFormat(currentConfirmationDate)
+                    showError = true
+                    return
+                }
+
+                do {
+                    try deleteKeychainCompletely()
+                    feedbackGenerator.notificationOccurred(.success)
+                    onDeleteSuccess()
+                } catch {
+                    Current.Log.error("Failed to delete keychain completely: \(error.localizedDescription)")
+                    errorMessage = error.localizedDescription
+                    showError = true
+                }
+
+                confirmationText = ""
+            }
+        } message: {
+            Text(
+                L10n.Settings.Debugging.DeleteSavedCredentials.message(currentConfirmationDate)
+            )
+        }
+    }
+}
+
 #Preview {
     DebugView()
+}
+
+extension DebugView: SettingsScreenSearchable {
+    static var settingsSearchEntries: [SettingsSearchEntry] {
+        [
+            SettingsSearchEntry(L10n.Settings.EventLog.title),
+            SettingsSearchEntry(L10n.Settings.LocationHistory.title),
+            SettingsSearchEntry(L10n.Settings.DatabaseExplorer.title),
+            SettingsSearchEntry(L10n.Settings.Debugging.ConfigurationTransfer.title),
+            SettingsSearchEntry(L10n.Settings.Debugging.ManageStorage.title),
+            SettingsSearchEntry(L10n.Settings.Debugging.CachedEntityData.title),
+            SettingsSearchEntry(L10n.Settings.Debugging.ClearWebCache.title),
+            SettingsSearchEntry(L10n.Settings.Debugging.ResetApp.title),
+            SettingsSearchEntry(L10n.Settings.Developer.ShowLogFiles.title),
+        ]
+    }
 }

@@ -1,10 +1,13 @@
 import Foundation
+import Shared
 import WebKit
 
 /// Use to avoid holding webview alive when adding WKScriptMessageHandler
 final class SafeScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    let server: Server
     weak var delegate: WKScriptMessageHandler?
-    init(delegate: WKScriptMessageHandler) {
+    init(server: Server, delegate: WKScriptMessageHandler) {
+        self.server = server
         self.delegate = delegate
         super.init()
     }
@@ -13,8 +16,21 @@ final class SafeScriptMessageHandler: NSObject, WKScriptMessageHandler {
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
+        // Only the top-level document on an allowed server origin may talk to the native bridge.
+        guard shouldAllowMessage(
+            isMainFrame: message.frameInfo.isMainFrame,
+            scheme: message.frameInfo.securityOrigin.protocol,
+            host: message.frameInfo.securityOrigin.host,
+            port: message.frameInfo.securityOrigin.port // Security origin port is 0 whenever not specified
+        ) else {
+            return
+        }
         delegate?.userContentController(
             userContentController, didReceive: message
         )
+    }
+
+    func shouldAllowMessage(isMainFrame: Bool, scheme: String, host: String, port: Int) -> Bool {
+        isMainFrame && ServerOriginValidator(server: server).isAllowedOrigin(scheme: scheme, host: host, port: port)
     }
 }

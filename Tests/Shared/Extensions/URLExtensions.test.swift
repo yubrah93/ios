@@ -7,6 +7,29 @@ import Testing
 @Suite("URL Extensions Tests")
 struct URLExtensionsTests {
     @Test(
+        "Given URLs that differ only by implicit default ports when checking base equality then returns true",
+        arguments: [
+            ("https://example.com", "https://example.com:443"),
+            ("http://example.com", "http://example.com:80"),
+        ]
+    )
+    func baseIsEqualNormalizesDefaultPorts(lhs: String, rhs: String) throws {
+        let lhsURL = try #require(URL(string: lhs))
+        let rhsURL = try #require(URL(string: rhs))
+
+        #expect(lhsURL.baseIsEqual(to: rhsURL))
+        #expect(rhsURL.baseIsEqual(to: lhsURL))
+    }
+
+    @Test("Given URLs with different non-default ports when checking base equality then returns false")
+    func baseIsEqualKeepsNonDefaultPortsDistinct() throws {
+        let lhsURL = try #require(URL(string: "https://example.com"))
+        let rhsURL = try #require(URL(string: "https://example.com:444"))
+
+        #expect(!lhsURL.baseIsEqual(to: rhsURL))
+    }
+
+    @Test(
         "Given local URLs when checking isLocal then returns true",
         arguments: [
             "http://homeassistant.local:8123",
@@ -90,6 +113,26 @@ struct URLExtensionsTests {
     }
 
     @Test(
+        "Given full Home Assistant URLs when extracting server base URL then path query and fragment are removed",
+        arguments: [
+            ("http://homeassistant:8123/lovelace/0", "http://homeassistant:8123"),
+            ("http://homeassistant:8123/lovelace/0?foo=bar#section", "http://homeassistant:8123"),
+            ("https://example.duckdns.org:8123/", "https://example.duckdns.org:8123"),
+            (
+                "https://user:pass@example.duckdns.org:8443/history#dashboard",
+                "https://user:pass@example.duckdns.org:8443"
+            ),
+        ]
+    )
+    func serverBaseURLRemovesPathQueryAndFragment(urlString: String, expectedString: String) throws {
+        let url = try #require(URL(string: urlString))
+        let expected = try #require(URL(string: expectedString))
+
+        #expect(url.serverBaseURL() == expected)
+        #expect(url.serverBaseURL().port == expected.port)
+    }
+
+    @Test(
         "Given various private IP ranges when checking isLocal then returns true",
         arguments: [
             "http://10.0.0.1:8123", // Start of 10.0.0.0/8
@@ -106,5 +149,79 @@ struct URLExtensionsTests {
         let url = try #require(URL(string: urlString))
         #expect(url.isLocal == true, "Private IP \(urlString) should be local")
         #expect(url.isRemote == false, "Private IP \(urlString) should not be remote")
+    }
+
+    @Test(
+        "Given a same-host redirect that changed port or scheme then adopts the resolved server base URL",
+        arguments: [
+            // attempted, resolved (with path/query/fragment), expected adopted base
+            (
+                "https://homeassistant.local:8123",
+                "https://homeassistant.local:8124/auth/authorize?response_type=code#x",
+                "https://homeassistant.local:8124"
+            ),
+            (
+                "http://homeassistant.local:8123",
+                "https://homeassistant.local:8123/auth/authorize",
+                "https://homeassistant.local:8123"
+            ),
+            ("https://ha.example.com:443", "https://ha.example.com:8443", "https://ha.example.com:8443"),
+        ]
+    )
+    func sameHostRedirectAdoptsPortOrScheme(attempted: String, resolved: String, expected: String) throws {
+        let attemptedURL = try #require(URL(string: attempted))
+        let resolvedURL = try #require(URL(string: resolved))
+        let expectedURL = try #require(URL(string: expected))
+
+        #expect(resolvedURL.sameHostRedirectBaseURL(from: attemptedURL) == expectedURL)
+    }
+
+    @Test(
+        "Given no relevant change, a different host, or an https->http downgrade then no redirect URL is adopted",
+        arguments: [
+            ("https://homeassistant.local:8123", "https://homeassistant.local:8123"), // identical
+            ("https://homeassistant.local:8123", "https://homeassistant.local:8123/auth/authorize?x=1"), // path only
+            ("https://homeassistant.local:8123", "https://other.local:8124"), // different host (never followed)
+            ("https://example.com", "https://example.com:443"), // explicit default port == implicit
+            ("https://homeassistant.local:8123", "http://homeassistant.local:8124"), // downgrade + port change
+            ("https://homeassistant.local:8123", "http://homeassistant.local:8123"), // pure https->http downgrade
+        ]
+    )
+    func sameHostRedirectReturnsNilWhenNotApplicable(attempted: String, resolved: String) throws {
+        let attemptedURL = try #require(URL(string: attempted))
+        let resolvedURL = try #require(URL(string: resolved))
+
+        #expect(resolvedURL.sameHostRedirectBaseURL(from: attemptedURL) == nil)
+    }
+
+    @Test(
+        "Given URLs equal ignoring query params, including the two root path spellings and the HA /0 suffix",
+        arguments: [
+            ("https://example.com", "https://example.com/"), // root "" vs "/"
+            ("https://example.com/", "https://example.com"),
+            ("https://example.com?external_auth=1", "https://example.com/"), // query ignored + root spelling
+            ("https://example.com/lovelace?edit=1", "https://example.com/lovelace"),
+            ("https://example.com/0", "https://example.com"), // HA /0 suffix on the root
+        ]
+    )
+    func isEqualIgnoringQueryParamsTreatsEquivalentURLsAsEqual(lhs: String, rhs: String) throws {
+        let lhsURL = try #require(URL(string: lhs))
+        let rhsURL = try #require(URL(string: rhs))
+
+        #expect(lhsURL.isEqualIgnoringQueryParams(to: rhsURL))
+    }
+
+    @Test(
+        "Given URLs with genuinely different paths or hosts then isEqualIgnoringQueryParams returns false",
+        arguments: [
+            ("https://example.com/lovelace", "https://example.com/lovelace/removed"),
+            ("https://example.com/", "https://other.com/"),
+        ]
+    )
+    func isEqualIgnoringQueryParamsSeparatesDifferentPages(lhs: String, rhs: String) throws {
+        let lhsURL = try #require(URL(string: lhs))
+        let rhsURL = try #require(URL(string: rhs))
+
+        #expect(!lhsURL.isEqualIgnoringQueryParams(to: rhsURL))
     }
 }

@@ -44,7 +44,7 @@ struct WidgetScriptsAppIntent: AppIntent, WidgetConfigurationIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
-        await Current.connectivity.syncNetworkInformation()
+        await Current.connectivity.refreshNetworkInformation()
         guard let scripts else { return .result(value: false) }
         for script in scripts {
             let intent = ScriptAppIntent()
@@ -60,12 +60,5 @@ struct WidgetScriptsAppIntent: AppIntent, WidgetConfigurationIntent {
         }
 
         return .result(value: true)
-    }
-}
-
-@available(iOS 16.0, macOS 13.0, watchOS 9.0, tvOS 16.0, *)
-private extension IntentDialog {
-    static var actionsParameterConfiguration: Self {
-        .init(stringLiteral: L10n.AppIntents.WidgetAction.actionsParameterConfiguration)
     }
 }

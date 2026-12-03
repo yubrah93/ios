@@ -29,18 +29,43 @@ class WebhookUpdateLocationTests: XCTestCase {
     func testNameOfZoneWhenSet() {
         Current.device.batteries = { [DeviceBattery(level: 44, state: .charging, attributes: [:])] }
 
-        let zone = with(RLMZone()) {
-            $0.entityId = "zone.given_name"
-            $0.serverIdentifier = "server1"
-            $0.Latitude = -2.34
-            $0.Longitude = -5.67
-            $0.Radius = 88.8
-        }
+        let zone = AppZone(
+            entityId: "zone.given_name",
+            serverIdentifier: "server1",
+            latitude: -2.34,
+            longitude: -5.67,
+            radius: 88.8
+        )
 
         let model = WebhookUpdateLocation(trigger: .BeaconRegionEnter, usingNameOf: zone)
         let json = model.toJSON()
         XCTAssertEqual(json["battery"] as? Int, 44)
         XCTAssertEqual(json["location_name"] as? String, "given_name")
+        XCTAssertNil(json["gps"])
+        XCTAssertNil(json["gps_accuracy"])
+        XCTAssertNil(json["speed"])
+        XCTAssertNil(json["altitude"])
+        XCTAssertNil(json["course"])
+        XCTAssertNil(json["vertical_accuracy"])
+    }
+
+    func testNameOfZoneWithInZones() {
+        Current.device.batteries = { [DeviceBattery(level: 44, state: .charging, attributes: [:])] }
+
+        let zone = AppZone(
+            entityId: "zone.given_name",
+            serverIdentifier: "server1"
+        )
+        let otherZone = AppZone(
+            entityId: "zone.other_name",
+            serverIdentifier: "server1"
+        )
+
+        let model = WebhookUpdateLocation(trigger: .GPSRegionEnter, usingNameOf: zone, inZones: [zone, otherZone])
+        let json = model.toJSON()
+        XCTAssertEqual(json["battery"] as? Int, 44)
+        XCTAssertEqual(json["location_name"] as? String, "given_name")
+        XCTAssertEqual(json["in_zones"] as? [String], ["zone.given_name", "zone.other_name"])
         XCTAssertNil(json["gps"])
         XCTAssertNil(json["gps_accuracy"])
         XCTAssertNil(json["speed"])
@@ -70,13 +95,13 @@ class WebhookUpdateLocationTests: XCTestCase {
         let model = WebhookUpdateLocation(
             trigger: .BeaconRegionEnter,
             location: CLLocation(latitude: 1.23, longitude: 4.56),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -95,14 +120,14 @@ class WebhookUpdateLocationTests: XCTestCase {
         let model = WebhookUpdateLocation(
             trigger: .BeaconRegionEnter,
             location: CLLocation(latitude: 1.23, longitude: 4.56),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-                $0.isPassive = true
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8,
+                isPassive: true
+            )
         )
 
         let json = model.toJSON()
@@ -123,13 +148,13 @@ class WebhookUpdateLocationTests: XCTestCase {
         let model = WebhookUpdateLocation(
             trigger: .BeaconRegionExit,
             location: CLLocation(latitude: 1.23, longitude: 4.56),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -151,13 +176,13 @@ class WebhookUpdateLocationTests: XCTestCase {
         let model = WebhookUpdateLocation(
             trigger: .BeaconRegionEnter,
             location: CLLocation(latitude: 1.23, longitude: 4.56),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.home"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.home",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -178,13 +203,13 @@ class WebhookUpdateLocationTests: XCTestCase {
         let model = WebhookUpdateLocation(
             trigger: .BeaconRegionExit,
             location: CLLocation(latitude: 1.23, longitude: 4.56),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -206,14 +231,14 @@ class WebhookUpdateLocationTests: XCTestCase {
         let model = WebhookUpdateLocation(
             trigger: .BeaconRegionExit,
             location: CLLocation(latitude: 1.23, longitude: 4.56),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-                $0.isPassive = true
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8,
+                isPassive: true
+            )
         )
 
         let json = model.toJSON()
@@ -247,13 +272,13 @@ class WebhookUpdateLocationTests: XCTestCase {
                 speedAccuracy: 109,
                 timestamp: now.addingTimeInterval(-110)
             ),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -286,13 +311,13 @@ class WebhookUpdateLocationTests: XCTestCase {
                 speedAccuracy: 109,
                 timestamp: now.addingTimeInterval(-110)
             ),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -301,6 +326,7 @@ class WebhookUpdateLocationTests: XCTestCase {
         XCTAssertEqual(json["gps"] as? [Double], [1.23, 4.56])
         XCTAssertEqual(json["gps_accuracy"] as? Double, 104)
         XCTAssertNil(json["location_name"])
+        XCTAssertNil(json["in_zones"])
         XCTAssertEqual(json["speed"] as? Double, 108)
         XCTAssertEqual(json["altitude"] as? Double, 103)
         XCTAssertEqual(json["course"] as? Double, 106)
@@ -325,13 +351,13 @@ class WebhookUpdateLocationTests: XCTestCase {
                 speedAccuracy: 109,
                 timestamp: now.addingTimeInterval(-110)
             ),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -364,13 +390,13 @@ class WebhookUpdateLocationTests: XCTestCase {
                 speedAccuracy: 109,
                 timestamp: now.addingTimeInterval(-110)
             ),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()
@@ -403,13 +429,13 @@ class WebhookUpdateLocationTests: XCTestCase {
                 speedAccuracy: 109,
                 timestamp: now.addingTimeInterval(-110)
             ),
-            zone: with(RLMZone()) {
-                $0.entityId = "zone.given_name"
-                $0.serverIdentifier = "server1"
-                $0.Latitude = -2.34
-                $0.Longitude = -5.67
-                $0.Radius = 88.8
-            }
+            zone: AppZone(
+                entityId: "zone.given_name",
+                serverIdentifier: "server1",
+                latitude: -2.34,
+                longitude: -5.67,
+                radius: 88.8
+            )
         )
 
         let json = model.toJSON()

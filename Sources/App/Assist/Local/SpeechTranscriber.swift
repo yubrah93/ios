@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import Speech
@@ -9,6 +10,12 @@ protocol SpeechTranscriberProtocol: AnyObject {
     var onTranscriptUpdate: ((String, Bool) -> Void)? { get set }
     var onError: ((Error) -> Void)? { get set }
     var onListeningStateChange: ((Bool) -> Void)? { get set }
+    /// Normalized microphone input level (0...1) emitted while listening, for UI feedback.
+    var onAudioLevelUpdate: ((Float) -> Void)? { get set }
+    /// When false, the caller owns the audio session (e.g. CarPlay keeps a .playAndRecord
+    /// session active for the whole conversation) and the transcriber must not reconfigure
+    /// or deactivate it.
+    var managesAudioSession: Bool { get set }
     func startListening() async throws
     func stopListening()
 }
@@ -45,6 +52,18 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
         case restricted
     }
 
+    private enum Constants {
+        /// Window of microphone RMS power (dBFS) mapped onto the 0...1 voice level. Matches
+        /// `AudioRecorder`: narrow on purpose, so normal speech spans the whole range. It assumes the
+        /// session's input dynamics processing is on, which is why `startListening` avoids
+        /// `.measurement` mode.
+        static let powerFloor: Float = -45
+        static let powerCeiling: Float = -15
+        /// The tap runs on a real-time audio thread and fires far faster than a screen refresh, so
+        /// levels leave it at about 30 Hz instead of once per buffer.
+        static let levelInterval: TimeInterval = 1.0 / 30
+    }
+
     // MARK: - Public Properties
 
     /// The current transcribed text (updates in real-time)
@@ -70,6 +89,12 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
     /// Called when listening state changes
     public var onListeningStateChange: ((Bool) -> Void)?
 
+    /// Called with a normalized microphone input level (0...1) while listening
+    public var onAudioLevelUpdate: ((Float) -> Void)?
+
+    /// Whether this transcriber configures and deactivates the shared audio session itself.
+    public var managesAudioSession = true
+
     // MARK: - Private Properties
 
     private var audioEngine: AVAudioEngine?
@@ -79,6 +104,14 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
     private let preferredLocale: Locale?
     private var silenceDetectionTask: Task<Void, Never>?
     private let silenceTimeout: TimeInterval = 1.5
+    private let finalGracePeriod: TimeInterval = 0.5
+    private var didReportFinalTranscript = false
+
+    // kAFAssistantErrorDomain error codes that indicate a normal session cancellation
+    // (internal Apple speech service domain, not publicly declared in the SDK)
+    private let kAFAssistantErrorDomain = "kAFAssistantErrorDomain"
+    private let kAFAssistantErrorCodeCancelled = 1
+    private let kAFAssistantErrorCodeTaskCancelled = 216
 
     // MARK: - Initialization
 
@@ -164,14 +197,44 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
         stopListening()
 
         transcript = ""
+        didReportFinalTranscript = false
         isListening = true
         errorMessage = nil
         onListeningStateChange?(true)
 
+        // Past this point the transcriber counts as listening, so every failure has to unwind
+        // through `stopListening()`. Leaving `isListening` set would make the *next* start report a
+        // stale stop to the caller while it is still setting the new session up.
+        do {
+            try startRecognition(with: speechRecognizer)
+        } catch {
+            stopListening()
+            throw error
+        }
+    }
+
+    /// Configures the audio session, engine and recognition task for a session the caller has
+    /// already marked as listening, and which it unwinds if this throws.
+    private func startRecognition(with speechRecognizer: SFSpeechRecognizer) throws {
         // Configure audio session
-        let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
-        try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        if managesAudioSession {
+            let audioSession = AVAudioSession.sharedInstance()
+            // `.default` rather than `.measurement`, which the framework documents as disabling the
+            // dynamics processing on input *and* output. On input that is the gain the level window
+            // below is calibrated against, so the orb sits still; and because the mode is a separate
+            // session property that `setCategory(.playback)` does not reset, it stays on the session
+            // afterwards and is what makes on-device TTS play back quietly. Matching `AudioRecorder`'s
+            // category and mode keeps the orb behaving the same whichever transcription path is used.
+            // Deactivated first, like `AudioRecorder` and `AudioPlayer` do, so the category is not
+            // switched underneath a session another Assist component left active. A failure here is
+            // not fatal: the category still has to be set, or recording starts on whatever the last
+            // playback left behind.
+            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            try AssistRecordingAudioSession.setCategory(on: audioSession)
+            // No `.notifyOthersOnDeactivation` here: the framework documents that option as valid
+            // only when deactivating.
+            try audioSession.setActive(true)
+        }
 
         // Create audio engine
         audioEngine = AVAudioEngine()
@@ -197,10 +260,28 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
         let recordingFormat = inputNode.outputFormat(forBus: 0)
 
         // Capture recognitionRequest locally so the tap closure does not access a @MainActor property
-        // from a background thread.
+        // from a background thread. The level's rate limit is held the same way, and the tap calls
+        // back serially, so it needs no further synchronisation.
         let capturedRequest = recognitionRequest
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
+        var lastLevelEmission: TimeInterval = .zero
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
             capturedRequest.append(buffer)
+
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastLevelEmission >= Constants.levelInterval else { return }
+            lastLevelEmission = now
+
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            let frameCount = vDSP_Length(buffer.frameLength)
+            guard frameCount > 0 else { return }
+            var meanSquare: Float = 0
+            vDSP_measqv(channelData, 1, &meanSquare, frameCount)
+            let decibels = 20 * log10(max(sqrt(meanSquare), .leastNormalMagnitude))
+            let range = Constants.powerCeiling - Constants.powerFloor
+            let level = max(0, min(1, (decibels - Constants.powerFloor) / range))
+            Task { @MainActor in
+                self?.onAudioLevelUpdate?(level)
+            }
         }
 
         // Start recognition task
@@ -210,12 +291,11 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
             }
         }
 
-        // Start audio engine — clean up on failure so isListening/audio session stay consistent
+        // Start audio engine
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
-            stopListening()
             throw TranscriberError.audioEngineError
         }
     }
@@ -238,18 +318,13 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
         isListening = false
 
         // Deactivate audio session
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if managesAudioSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
 
         if wasListening {
             onListeningStateChange?(false)
         }
-    }
-
-    /// Get list of locales that support on-device speech recognition
-    public static var supportedLocales: [Locale] {
-        SFSpeechRecognizer.supportedLocales()
-            .filter { SFSpeechRecognizer(locale: $0)?.supportsOnDeviceRecognition == true }
-            .sorted { $0.identifier < $1.identifier }
     }
 
     // MARK: - Private Methods
@@ -257,18 +332,30 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
     private func handleRecognitionResult(_ result: SFSpeechRecognitionResult?, error: Error?) {
         if let result {
             transcript = result.bestTranscription.formattedString
-            onTranscriptUpdate?(transcript, result.isFinal)
-            if !result.isFinal {
+            if result.isFinal {
+                reportFinalIfNeeded()
+            } else {
+                onTranscriptUpdate?(transcript, false)
                 scheduleSilenceDetection()
             }
         }
 
         if let error {
-            // Ignore cancellation errors
+            // Ignore cancellation errors from the AFAssistant speech service
+            // (e.g. task cancelled after endAudio). Check both domain and code to
+            // avoid misclassifying unrelated errors that share the same numeric code.
             let nsError = error as NSError
-            if nsError.code != 216, nsError.code != 1 { // cancellation codes
+            let isCancellation = nsError.domain == kAFAssistantErrorDomain &&
+                (nsError.code == kAFAssistantErrorCodeTaskCancelled || nsError.code == kAFAssistantErrorCodeCancelled)
+            if !isCancellation {
                 errorMessage = error.localizedDescription
                 onError?(error)
+            } else {
+                // The recognizer can cancel right after `endAudio()` without ever
+                // delivering an `isFinal == true` result (observed on iOS 26 with
+                // on-device recognition). Surface the transcript built so far so
+                // it isn't silently dropped.
+                reportFinalIfNeeded()
             }
             stopListening()
         }
@@ -278,12 +365,28 @@ public final class SpeechTranscriber: ObservableObject, SpeechTranscriberProtoco
         }
     }
 
+    private func reportFinalIfNeeded() {
+        guard !didReportFinalTranscript else { return }
+        let text = transcript
+        guard !text.isEmpty else { return }
+        didReportFinalTranscript = true
+        onTranscriptUpdate?(text, true)
+    }
+
     private func scheduleSilenceDetection() {
         silenceDetectionTask?.cancel()
         silenceDetectionTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64((self?.silenceTimeout ?? 1.5) * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.recognitionRequest?.endAudio()
+
+            // Fallback: if the recognizer fails to deliver a final result after
+            // `endAudio()`, finalize the transcript ourselves so the assist
+            // pipeline still receives the recognized text.
+            try? await Task.sleep(nanoseconds: UInt64(self.finalGracePeriod * 1_000_000_000))
+            guard !Task.isCancelled, self.isListening, !self.didReportFinalTranscript else { return }
+            self.reportFinalIfNeeded()
+            self.stopListening()
         }
     }
 

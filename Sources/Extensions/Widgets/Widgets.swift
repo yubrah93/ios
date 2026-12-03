@@ -7,23 +7,9 @@ enum WidgetLauncher {
     static func main() {
         if #available(iOSApplicationExtension 18.0, *) {
             WidgetsBundle18.main()
-        } else if #available(iOSApplicationExtension 17.0, *) {
-            WidgetsBundle17.main()
         } else {
-            WidgetsBundleLegacy.main()
+            WidgetsBundle17.main()
         }
-    }
-}
-
-struct WidgetsBundleLegacy: WidgetBundle {
-    init() {
-        MaterialDesignIcons.register()
-    }
-
-    var body: some Widget {
-        WidgetAssist()
-        LegacyWidgetActions()
-        WidgetOpenPage()
     }
 }
 
@@ -34,16 +20,24 @@ struct WidgetsBundle17: WidgetBundle {
     }
 
     var body: some Widget {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if #available(iOSApplicationExtension 17.2, *) {
+            HALiveActivityConfiguration()
+        }
+        #endif
+        WidgetEntities()
+        WidgetAreas()
+        WidgetEnergy()
         WidgetCommonlyUsedEntities()
+        WidgetCalendar()
+        WidgetOpenPage()
         WidgetCustom()
-        WidgetAssist()
-        WidgetScripts()
         WidgetTodoList()
+        WidgetAssist()
         WidgetGauge()
         WidgetDetails()
-        WidgetActions()
-        WidgetOpenPage()
         WidgetSensors()
+        WidgetScripts()
     }
 }
 
@@ -54,7 +48,12 @@ struct WidgetsBundle18: WidgetBundle {
     }
 
     var body: some Widget {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        HALiveActivityConfigurationSupplemental()
+        #endif
+
         // Controls
+        ControlOpenHomeAssistant()
         ControlAssist()
         ControlLight()
         ControlSwitch()
@@ -67,26 +66,19 @@ struct WidgetsBundle18: WidgetBundle {
         ControlOpenPage()
         ControlOpenEntity()
         ControlOpenCamera()
-        ControlOpenCoverEntity()
-        ControlOpenInputBoolean()
-        ControlOpenLight()
-        ControlOpenLock()
-        ControlOpenSensor()
-        ControlOpenSwitch()
-        #if DEBUG
-        ControlOpenCamerasList()
-        #endif
-
         // Widgets
+        WidgetEntities()
+        WidgetAreas()
+        WidgetEnergy()
         WidgetCommonlyUsedEntities()
+        WidgetCalendar()
+        WidgetOpenPage()
         WidgetCustom()
-        WidgetAssist()
-        WidgetScripts()
         WidgetTodoList()
+        WidgetAssist()
         WidgetGauge()
         WidgetDetails()
         WidgetSensors()
-        WidgetActions()
-        WidgetOpenPage()
+        WidgetScripts()
     }
 }

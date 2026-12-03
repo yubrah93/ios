@@ -1,10 +1,8 @@
 import Foundation
-import GRDB
 import HAKit
 import PromiseKit
 import Shared
 
-@available(iOS 16.0, *)
 final class CarPlayEntitiesListViewModel {
     enum FilterType {
         case domain(String)
@@ -20,32 +18,13 @@ final class CarPlayEntitiesListViewModel {
     private var entitiesCachedStates: HACachedStates
 
     private var entityProviders: [CarPlayEntityListItem] = []
+    private var excludedEntityIds: Set<String> = []
     weak var templateProvider: CarPlayEntitiesListTemplate?
 
     private var sortedEntities: [HAEntity] {
-        // Fetch entity registry data to exclude configuration/diagnostic entities
-        let entitiesWithCategories: Set<String> = {
-            do {
-                let registryEntities = try Current.database().read { db in
-                    try AppEntityRegistryListForDisplay
-                        .filter(
-                            Column(DatabaseTables.AppEntityRegistryListForDisplay.serverId.rawValue) == server
-                                .identifier.rawValue
-                        )
-                        .fetchAll(db)
-                }
-                // Create a set of entity IDs that have a non-nil category (config/diagnostic entities)
-                return Set(registryEntities.filter { $0.registry.entityCategory != nil }.map(\.entityId))
-            } catch {
-                Current.Log
-                    .error("Failed to fetch entity registry for CarPlay filtering: \(error.localizedDescription)")
-                return []
-            }
-        }()
-
         let entities = entitiesCachedStates.all.filter({ entity in
-            // Filter out entities with categories (configuration/diagnostic)
-            guard !entitiesWithCategories.contains(entity.entityId) else {
+            // Filter out hidden entities and entities with categories (configuration/diagnostic)
+            guard !excludedEntityIds.contains(entity.entityId) else {
                 return false
             }
 
@@ -96,7 +75,23 @@ final class CarPlayEntitiesListViewModel {
         self.entitiesCachedStates = entitiesCachedStates
     }
 
+    private func refreshExcludedEntityIds() {
+        do {
+            let registryEntities = try EntityRegistryListForDisplay.Entity.config(serverId: server.identifier.rawValue)
+            excludedEntityIds = Set(
+                registryEntities
+                    .filter { $0.entityCategory != nil || $0.isHidden }
+                    .map(\.entityId)
+            )
+        } catch {
+            Current.Log
+                .error("Failed to fetch entity registry for CarPlay filtering: \(error.localizedDescription)")
+            excludedEntityIds = []
+        }
+    }
+
     func update() {
+        refreshExcludedEntityIds()
         // Fetch all areas for this server once and create a lookup map
         let areas: [AppArea]
         do {
@@ -114,7 +109,16 @@ final class CarPlayEntitiesListViewModel {
 
         entityProviders = sortedEntities.map { entity in
             let area = entityToAreaMap[entity.entityId]
-            return CarPlayEntityListItem(serverId: server.identifier.rawValue, entity: entity, area: area)
+            let provider = CarPlayEntityListItem(
+                serverId: server.identifier.rawValue,
+                entity: entity,
+                area: area
+            )
+            provider.onDeferredPresentationUpdate = { [weak self] in
+                guard let self else { return }
+                templateProvider?.updateItems(entityProviders: entityProviders)
+            }
+            return provider
         }
 
         templateProvider?.updateItems(entityProviders: entityProviders)
@@ -122,46 +126,101 @@ final class CarPlayEntitiesListViewModel {
 
     func updateStates(entities: HACachedStates) {
         entitiesCachedStates = entities
-        // Avoid computing property several times
-        let sortedEntities = sortedEntities
+        var didUpdateItems = false
         entityProviders.forEach { item in
-            guard let updatedEntity = sortedEntities.first(where: { $0.entityId == item.entity.entityId }),
-                  item.entity.state != updatedEntity.state else { return }
+            guard let updatedEntity = entities[item.entity.entityId],
+                  shouldRefreshPresentation(for: item.entity, with: updatedEntity) else { return }
             item.update(serverId: server.identifier.rawValue, entity: updatedEntity)
+            didUpdateItems = true
+        }
+
+        if didUpdateItems {
+            templateProvider?.updateItems(entityProviders: entityProviders)
         }
     }
 
-    func handleEntityTap(entity: HAEntity, completion: @escaping () -> Void) {
+    private func shouldRefreshPresentation(for currentEntity: HAEntity, with updatedEntity: HAEntity) -> Bool {
+        currentEntity.state != updatedEntity.state ||
+            currentEntity.lastUpdated != updatedEntity.lastUpdated ||
+            currentEntity.attributes.friendlyName != updatedEntity.attributes.friendlyName ||
+            currentEntity.attributes.icon != updatedEntity.attributes.icon ||
+            currentEntity.attributes.dictionary["unit_of_measurement"] as? String !=
+            updatedEntity.attributes.dictionary["unit_of_measurement"] as? String ||
+            currentEntity.attributes.dictionary["device_class"] as? String !=
+            updatedEntity.attributes.dictionary["device_class"] as? String ||
+            currentEntity.attributes.dictionary["color_mode"] as? String !=
+            updatedEntity.attributes.dictionary["color_mode"] as? String ||
+            EntityColorAttributesParser.parseRGBColor(
+                from: currentEntity.attributes.dictionary["rgb_color"]
+            ) != EntityColorAttributesParser.parseRGBColor(
+                from: updatedEntity.attributes.dictionary["rgb_color"]
+            ) ||
+            EntityColorAttributesParser.parseHSColor(
+                from: currentEntity.attributes.dictionary["hs_color"]
+            ) != EntityColorAttributesParser.parseHSColor(
+                from: updatedEntity.attributes.dictionary["hs_color"]
+            )
+    }
+
+    func handleEntityTap(
+        entity: HAEntity,
+        executionStarted: @escaping () -> Void = {},
+        executionFinished: @escaping () -> Void = {},
+        completion: @escaping () -> Void
+    ) {
         guard let api = Current.api(for: server) else {
-            Current.Log.error("No API available to handle CarPlay entity tap")
+            templateProvider?.presentOperationFailure(.noConnection)
             completion()
             return
         }
 
         if let domain = Domain(rawValue: entity.domain), domain == .lock {
             // Show confirmation and use shared execution method
-            templateProvider?.displayLockConfirmation(entity: entity, completion: {
+            templateProvider?.displayLockConfirmation(entity: entity, completion: { [weak self] in
+                guard let self else { return }
+                executionStarted()
+                let deadline = makeDeadline(executionFinished: executionFinished)
                 CarPlayLockConfirmation.execute(
                     entityId: entity.entityId,
                     currentState: entity.state,
                     api: api
-                ) { success in
-                    if !success {
-                        Current.Log.error("Failed to execute lock action for entity: \(entity.entityId)")
+                ) { error in
+                    if let error {
+                        deadline.fail(error)
+                    } else {
+                        deadline.succeed()
                     }
                 }
             })
             completion()
+        } else if let domain = Domain(rawValue: entity.domain), domain.hasControlScreen {
+            // Domains without a single tap action (climate) push their own control screen.
+            templateProvider?.displayControlScreen(entity: entity, server: server)
+            completion()
         } else {
             // For non-lock entities, use entity.onPress directly
+            executionStarted()
+            let deadline = makeDeadline(executionFinished: executionFinished)
+            // CarPlay wants the row's handler released promptly, and the row already says it is
+            // executing — so the call's outcome is reported through the deadline rather than by
+            // holding the handler open for as long as the server takes.
+            completion()
             firstly {
                 entity.onPress(for: api)
             }.done {
-                completion()
+                deadline.succeed()
             }.catch { error in
-                Current.Log.error("Received error from callService during onPress call: \(error)")
-                completion()
+                deadline.fail(error)
             }
+        }
+    }
+
+    /// A deadline that settles the row and, on failure, tells the driver why.
+    private func makeDeadline(executionFinished: @escaping () -> Void) -> CarPlayOperationDeadline {
+        CarPlayOperationDeadline(server: server) { [weak self] error in
+            executionFinished()
+            guard let error else { return }
+            self?.templateProvider?.presentOperationFailure(error)
         }
     }
 }

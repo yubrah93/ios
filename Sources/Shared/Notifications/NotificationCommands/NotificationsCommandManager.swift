@@ -1,5 +1,5 @@
-import Communicator
-import PromiseKit
+import Foundation
+@preconcurrency import PromiseKit
 import UserNotifications
 import WidgetKit
 
@@ -22,6 +22,11 @@ public class NotificationCommandManager {
         register(command: "clear_notification", handler: HandlerClearNotification())
         #if os(iOS)
         register(command: "update_complications", handler: HandlerUpdateComplications())
+        #if !targetEnvironment(macCatalyst)
+        if #available(iOS 17.2, *) {
+            register(command: "live_activity", handler: HandlerStartOrUpdateLiveActivity())
+        }
+        #endif
         #endif
 
         #if os(iOS) || os(macOS)
@@ -36,8 +41,28 @@ public class NotificationCommandManager {
     }
 
     public func handle(_ payload: [AnyHashable: Any]) -> Promise<Void> {
-        guard let hadict = payload["homeassistant"] as? [String: Any],
-              let command = hadict["command"] as? String else {
+        guard var hadict = payload["homeassistant"] as? [String: Any] else {
+            return .init(error: CommandError.notCommand)
+        }
+
+        if let webhookId = payload["webhook_id"] as? String {
+            hadict["webhook_id"] = webhookId
+        }
+
+        if let confirmID = payload[LocalPushManager.confirmIDUserInfoKey] as? String {
+            hadict[LocalPushManager.confirmIDUserInfoKey] = confirmID
+        }
+
+        // Support data.live_update: true — the same field Android uses for Live Updates.
+        // A single YAML automation can target both platforms with no platform-specific keys.
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if #available(iOS 17.2, *), hadict["live_update"] as? Bool == true,
+           let handler = commands["live_activity"] {
+            return handler.handle(hadict)
+        }
+        #endif
+
+        guard let command = hadict["command"] as? String else {
             return .init(error: CommandError.notCommand)
         }
 
@@ -84,11 +109,33 @@ private struct HandlerLocationUpdate: NotificationCommandHandler {
 
 private struct HandlerClearNotification: NotificationCommandHandler {
     func handle(_ payload: [String: Any]) -> Promise<Void> {
-        Current.Log.verbose("clearing notification for \(payload)")
+        Current.Log.verbose("Clearing notification for \(LogRedaction.redactValues(in: payload))")
         let keys = ["tag", "collapseId"].compactMap { payload[$0] as? String }
         if !keys.isEmpty {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: keys)
         }
+
+        // ActivityKit works only in the app, not the PushProvider extension, so the extension
+        // hands the end off via the App Group queue + a Darwin signal for the app to drain. The
+        // confirm id, when present, lets the app report back so the extension can have the server
+        // re-send the end through APNs when the app is suspended.
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if #available(iOS 17.2, *), let tag = payload["tag"] as? String, !tag.isEmpty {
+            if Current.isAppExtension {
+                LiveActivityPendingEnd.handOff(tag: tag, payload: payload)
+                return .value(())
+            }
+            return Promise<Void> { seal in
+                Task {
+                    Current.Log.verbose("Clearing live activity for \(LogRedaction.redactValues(in: payload))")
+                    await Current.liveActivityRegistry?.end(tag: tag, dismissalPolicy: .immediate)
+                    // https://stackoverflow.com/a/56657888/6324550
+                    DispatchQueue.main.async { seal.fulfill(()) }
+                }
+            }
+        }
+        #endif
+
         // https://stackoverflow.com/a/56657888/6324550
         return Promise<Void> { seal in
             DispatchQueue.main.async {
@@ -102,7 +149,7 @@ private struct HandlerClearNotification: NotificationCommandHandler {
 private struct HandlerUpdateComplications: NotificationCommandHandler {
     func handle(_ payload: [String: Any]) -> Promise<Void> {
         Promise<Void> { seal in
-            Communicator.shared.transfer(ComplicationInfo(content: [:])) { result in
+            Communicator.shared.transfer(HAWatchConnectivity.ComplicationInfo(content: [:])) { result in
                 switch result {
                 case .success: seal.fulfill(())
                 case let .failure(error): seal.reject(error)

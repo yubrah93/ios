@@ -2,21 +2,28 @@ import Foundation
 @testable import HomeAssistant
 import Shared
 import UIKit
+import XCTest
 
 final class MockWebViewController: WebViewControllerProtocol {
     var webViewExternalMessageHandler: WebViewExternalMessageHandlerProtocol
     var canGoBack: Bool = false
     var canGoForward: Bool = false
+    var currentPageURL: URL?
     var traitCollection: UITraitCollection = .init()
     var server: Server = ServerFixture.standard
     var connectionState: FrontEndConnectionState = .connected
     var overlayedController: UIViewController?
+    var assistZoomAnchorView: UIView?
+    var pendingAssistZoomSourceView: UIView?
+    var presentsNextAssistAsSheet = false
 
     var presentOverlayControllerCalled = false
     var presentControllerCalled = false
     var evaluateJavaScriptCalled = false
+    var evaluateJavaScriptCallCount = 0
     var lastEvaluatedJavaScriptScript: String?
     var lastEvaluatedJavaScriptCompletion: ((Any?, (any Error)?) -> Void)?
+    var evaluateJavaScriptExpectation: XCTestExpectation?
     var dismissControllerAboveOverlayControllerCalled = false
     var dismissOverlayControllerCalled = false
     var dismissOverlayControllerLastAnimated = false
@@ -29,29 +36,49 @@ final class MockWebViewController: WebViewControllerProtocol {
     var lastUpdateImprovEntryViewState = false
     var refreshCalled = false
     var presentAlertControllerCalled = false
+    var shownBannerRequests = [BannerRequest]()
+    var hiddenBannerIDs = [String]()
+    var onscreenEntityId: String?
+    var handleExternalAuthFailureCalled = false
+    var lastExternalAuthFailure: Error?
+    var handleExternalAuthFailureExpectation: XCTestExpectation?
+    var handleFrontendRestoredFromPageCacheCalled = false
+    var showLoggedOutStateCalled = false
+    var showLoggedOutStateExpectation: XCTestExpectation?
+    var openInBrowserCalled = false
+    var handleOverlayDismissedCallCount = 0
 
     init() {
         self.webViewExternalMessageHandler = MockWebViewExternalMessageHandler()
     }
+
+    var presentationWindow: UIWindow?
+    private(set) var showSettingsCalled = false
 
     func load(request: URLRequest) {
         // Simulate loading a request
     }
 
     func showSettingsViewController() {
-        // Simulate showing settings
+        showSettingsCalled = true
     }
 
     func openDebug() {
         // Simulate opening debug view
     }
 
+    private(set) var goBackCallCount = 0
     func goBack() {
-        // Simulate going back
+        goBackCallCount += 1
     }
 
+    private(set) var goForwardCallCount = 0
     func goForward() {
-        // Simulate going forward
+        goForwardCallCount += 1
+    }
+
+    func openInBrowser() {
+        openInBrowserCalled = true
     }
 
     func styleUI() {
@@ -63,10 +90,21 @@ final class MockWebViewController: WebViewControllerProtocol {
         overlayedController = controller
     }
 
+    private(set) var makeWebViewFirstResponderCalled = false
+    /// How many scripts had already run when the web view was made first responder.
+    private(set) var scriptsRunBeforeMakingWebViewFirstResponder: Int?
+
+    func makeWebViewFirstResponder() {
+        makeWebViewFirstResponderCalled = true
+        scriptsRunBeforeMakingWebViewFirstResponder = evaluateJavaScriptCallCount
+    }
+
     func evaluateJavaScript(_ script: String, completion: ((Any?, (any Error)?) -> Void)?) {
         evaluateJavaScriptCalled = true
+        evaluateJavaScriptCallCount += 1
         lastEvaluatedJavaScriptScript = script
         lastEvaluatedJavaScriptCompletion = completion
+        evaluateJavaScriptExpectation?.fulfill()
     }
 
     func dismissOverlayController(animated: Bool, completion: (() -> Void)?) {
@@ -84,6 +122,21 @@ final class MockWebViewController: WebViewControllerProtocol {
         lastSettingButtonState = state
     }
 
+    func handleFrontendRestoredFromPageCache() {
+        handleFrontendRestoredFromPageCacheCalled = true
+    }
+
+    func handleExternalAuthFailure(error: Error) {
+        handleExternalAuthFailureCalled = true
+        lastExternalAuthFailure = error
+        handleExternalAuthFailureExpectation?.fulfill()
+    }
+
+    func showLoggedOutState() {
+        showLoggedOutStateCalled = true
+        showLoggedOutStateExpectation?.fulfill()
+    }
+
     func updateImprovEntryView(show: Bool) {
         updateImprovEntryViewCalled = true
         lastUpdateImprovEntryViewState = show
@@ -94,8 +147,20 @@ final class MockWebViewController: WebViewControllerProtocol {
         lastNavigateToPathPath = path
     }
 
+    func showBanner(request: BannerRequest) {
+        shownBannerRequests.append(request)
+    }
+
+    func hideBanner(id: String) {
+        hiddenBannerIDs.append(id)
+    }
+
     func refresh() {
         refreshCalled = true
+    }
+
+    func handleOverlayDismissed() {
+        handleOverlayDismissedCallCount += 1
     }
 
     func refreshIfDisconnected() {
@@ -104,5 +169,14 @@ final class MockWebViewController: WebViewControllerProtocol {
 
     func presentAlertController(controller: UIViewController, animated: Bool) {
         presentAlertControllerCalled = true
+    }
+
+    func setOnscreenEntity(entityId: String) {
+        onscreenEntityId = entityId
+    }
+
+    func clearOnscreenEntity(entityId: String) {
+        guard onscreenEntityId == entityId else { return }
+        onscreenEntityId = nil
     }
 }

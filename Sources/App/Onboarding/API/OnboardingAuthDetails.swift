@@ -8,7 +8,7 @@ class OnboardingAuthDetails: Equatable {
     var clientCertificate: ClientCertificate?
 
     init(baseURL: URL) throws {
-        guard var components = URLComponents(url: baseURL.sanitized(), resolvingAgainstBaseURL: false) else {
+        guard var components = URLComponents(url: baseURL.serverBaseURL(), resolvingAgainstBaseURL: false) else {
             throw OnboardingAuthError(kind: .invalidURL)
         }
 
@@ -21,10 +21,6 @@ class OnboardingAuthDetails: Equatable {
             clientID = "https://home-assistant.io/iOS/dev-auth"
             redirectURI = "homeassistant-dev://auth-callback"
             scheme = "homeassistant-dev"
-        } else if Current.appConfiguration == .beta {
-            clientID = "https://home-assistant.io/iOS/beta-auth"
-            redirectURI = "homeassistant-beta://auth-callback"
-            scheme = "homeassistant-beta"
         } else {
             clientID = "https://home-assistant.io/iOS"
             redirectURI = "homeassistant://auth-callback"
@@ -32,7 +28,7 @@ class OnboardingAuthDetails: Equatable {
         }
         // swiftlint:enable prohibit_environment_assignment
 
-        components.path += "/auth/authorize"
+        components.path = "/auth/authorize"
         components.queryItems = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: clientID),

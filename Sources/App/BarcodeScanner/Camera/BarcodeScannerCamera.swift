@@ -7,11 +7,12 @@ protocol BarcodeScannerCameraDelegate: AnyObject {
     func didDetectBarcode(_ code: String, format: String)
 }
 
-final class BarcodeScannerCamera: NSObject {
+final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
     private let captureSession = AVCaptureSession()
     private var isCaptureSessionConfigured = false
     private var deviceInput: AVCaptureDeviceInput?
     private var videoOutput: AVCaptureVideoDataOutput?
+    private var videoOrientation: AVCaptureVideoOrientation = .portrait
     private let metadataOutput = AVCaptureMetadataOutput()
     private var sessionQueue: DispatchQueue!
     private let feedbackGenerator = UINotificationFeedbackGenerator()
@@ -29,7 +30,7 @@ final class BarcodeScannerCamera: NSObject {
 
     public var screenSize: CGSize? {
         didSet {
-            // Prevent unecessary updates
+            // Prevent unnecessary updates
             guard let screenSize else { return }
             // Calculate normalized rectOfInterest for AVFoundation
             let cameraSquareSize = BarcodeScannerView.cameraSquareSize
@@ -100,12 +101,13 @@ final class BarcodeScannerCamera: NSObject {
         feedbackGenerator.prepare()
     }
 
-    private func configureCaptureSession(completionHandler: (_ success: Bool) -> Void) {
+    func configureCaptureSession(completionHandler: (_ success: Bool) -> Void) {
         var success = false
 
         captureSession.beginConfiguration()
 
         defer {
+            applyVideoOrientation()
             self.captureSession.commitConfiguration()
             completionHandler(success)
         }
@@ -154,9 +156,7 @@ final class BarcodeScannerCamera: NSObject {
             .upce,
         ]
 
-        if #available(iOS 15.4, *) {
-            metadataObjectTypes.append(.codabar)
-        }
+        metadataObjectTypes.append(.codabar)
 
         metadataOutput.metadataObjectTypes = metadataObjectTypes
 
@@ -308,22 +308,26 @@ final class BarcodeScannerCamera: NSObject {
         }
     }
 
-    private var deviceOrientation: UIDeviceOrientation {
-        var orientation = UIDevice.current.orientation
-        if orientation == UIDeviceOrientation.unknown {
-            orientation = UIScreen.main.orientation
+    var currentVideoOrientation: AVCaptureVideoOrientation {
+        get async {
+            await withCheckedContinuation { continuation in
+                sessionQueue.async { [self] in
+                    continuation.resume(returning: videoOrientation)
+                }
+            }
         }
-        return orientation
     }
 
-    private func videoOrientationFor(_ deviceOrientation: UIDeviceOrientation) -> AVCaptureVideoOrientation? {
-        switch deviceOrientation {
-        case .portrait: return AVCaptureVideoOrientation.portrait
-        case .portraitUpsideDown: return AVCaptureVideoOrientation.portraitUpsideDown
-        case .landscapeLeft: return AVCaptureVideoOrientation.landscapeRight
-        case .landscapeRight: return AVCaptureVideoOrientation.landscapeLeft
-        default: return nil
+    func updateVideoOrientation(for interfaceOrientation: UIInterfaceOrientation) {
+        guard let orientation = AVCaptureVideoOrientation(interfaceOrientation: interfaceOrientation) else { return }
+        sessionQueue.async { [self] in
+            videoOrientation = orientation
+            applyVideoOrientation()
         }
+    }
+
+    private func applyVideoOrientation() {
+        videoOutput?.connection(with: .video)?.setVideoOrientationIfSupported(videoOrientation)
     }
 }
 
@@ -334,12 +338,6 @@ extension BarcodeScannerCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         guard let pixelBuffer = sampleBuffer.imageBuffer else { return }
-
-        if connection.isVideoOrientationSupported,
-           let videoOrientation = videoOrientationFor(deviceOrientation) {
-            connection.videoOrientation = videoOrientation
-        }
-
         addToPreviewStream?(CIImage(cvPixelBuffer: pixelBuffer))
     }
 }
